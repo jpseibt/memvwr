@@ -41,7 +41,6 @@ let g:loaded_memvwr = 1
 " [x] edit values, both from bytes field or ascii preview.
 " [x] create memvwr from file.
 " [x] save to file.
-" [ ] poke memory of debuggee (termdebug).
 " [o] add more information about analysed dump: expression, timestamp, ... (termdebug).
 " [x] inspector for byte combinations (uint32_t, double, etc.), maybe with floating
 "     windows, like :Eval command from termdebug. (look into `eval()`)
@@ -59,9 +58,11 @@ let g:loaded_memvwr = 1
 "           32-bit signed int (the current inspector is assuming 64-bit).
 " [ ] look into making window positions more flexible (look into how winid is being handled).
 " [ ] offset option for alignment, like the padding at the end of a view.
+" [ ] pull a blob in chunks of N bytes instead of trying to format a huge view into the buffer.
+" [ ] track view source/owner (file, raw blob, termdebug, etc.) to keep edit callbacks from miss-firing.
 
 let s:memvwr_name          = '(MEMVWR)'
-let s:memvwr_bufnr         = 0
+let s:memvwr_bufnr         = -1
 let s:memvwr_winid         = 0
 let s:memvwr_blob          = 0z
 let s:memvwr_blob_len      = 0
@@ -112,15 +113,15 @@ let s:memvwr_is_little_endian = 1
 let s:memvwr_endianness_label = ['Big-Endian', 'Little-Endian']
 
 let s:memvwr_win_info_name  = '(MEMVWR -INFO WINDOW-)'
-let s:memvwr_win_info_bufnr = 0
+let s:memvwr_win_info_bufnr = -1
 let s:memvwr_win_info_winid = 0
 
 let s:memvwr_popup_info_name  = '(MEMVWR -INFO-)'
-let s:memvwr_popup_info_bufnr = 0
+let s:memvwr_popup_info_bufnr = -1
 let s:memvwr_popup_info_winid = 0
 
 let s:memvwr_popup_inspector_name  = '(MEMVWR -INSPECTOR-)'
-let s:memvwr_popup_inspector_bufnr = 0
+let s:memvwr_popup_inspector_bufnr = -1
 let s:memvwr_popup_inspector_winid = 0
 
 let s:f32_sign     = 0
@@ -135,10 +136,11 @@ let s:f64_type     = '_' " [Normal, Infinity, NaN, Zero, Subnormal]
 "------------------------------
 " Editing the blob
 "
-let s:memvwr_edit_byte_info         = []
-let s:memvwr_edit_byte_new_val      = -1
-let s:memvwr_edit_byte_prev_val     = -1
-let s:memvwr_edit_byte_prev_bufline = ''
+let s:memvwr_edited_byte_info     = []
+let s:memvwr_edited_byte_prev_val = -1
+
+let s:memvwr_edit_mode_info = []
+let s:memvwr_edit_mode_prev_bufline = ''
 
 let s:VALID_CHARS = {
       \   '16': '0123456789ABCDEFabcdef',
@@ -244,9 +246,10 @@ function! s:MemvwrUpdateLayout()
   endif
 
   " Pick address label based on available columns
-  " 18+: 'MEMVR      Address', 16+: 'MEMVWR   Address', 7+: 'Address', 4+: 'Addr', or nothing
+  " 18+: 'MEMVWR      Address', 16+: 'MEMVWR   Address', 7+: 'Address', 4+: 'Addr', or nothing
+  "
   let l:len_addr_label = strlen(printf(l:addr_format_str, ' ')) - 1 " minus ':'
-  let l:addr_label = (l:len_addr_label >= 18) ? 'MEMVR      Address'
+  let l:addr_label = (l:len_addr_label >= 18) ? 'MEMVWR     Address'
                  \ : (l:len_addr_label >= 16) ? 'MEMVWR   Address'
                  \ : (l:len_addr_label >= 7)  ? 'Address'
                  \ : (l:len_addr_label >= 4)  ? 'Addr'
@@ -429,7 +432,8 @@ function! s:MemvwrWinInfoUpdate()
     let l:lines = []
 
     if s:memvwr_cursor_is_valid
-      " TODO: consider doing this only when CursorHold (see `:help CursorHold`)
+      " TODO: consider doing this only when CursorHold (see `:help CursorHold`),
+      "       or see `:help timer`.
       let l:byte = s:memvwr_blob[s:memvwr_cursor_blob_idx]
       let l:ascii_char = (l:byte >= 32 && l:byte <= 126) ? printf("'%c'", l:byte) : 'N/P'
 
@@ -648,7 +652,7 @@ function! MemvwrPopupCloseInfo(id=0, result=-1)
 
     execute 'silent! bw! ' . s:memvwr_popup_info_bufnr
     let s:memvwr_popup_info_winid = 0
-    let s:memvwr_popup_info_bufnr = 0
+    let s:memvwr_popup_info_bufnr = -1
     echomsg '[MemvwrPopupCloseInfo] Closed buffer assigned to ' . s:memvwr_popup_info_name
   endif
 endfunction
@@ -664,7 +668,7 @@ function! s:MemvwrPopupInspectorToggle()
     silent! autocmd! MemvwrPopupInspectorAutoClose
     execute 'silent! bw! ' . s:memvwr_popup_inspector_bufnr
     let s:memvwr_popup_inspector_winid = 0
-    let s:memvwr_popup_inspector_bufnr = 0
+    let s:memvwr_popup_inspector_bufnr = -1
     echomsg '[s:MemvwrPopupInspectorToggle] Closed buffer assigned to ' . s:memvwr_popup_inspector_name
 
   else
@@ -1077,6 +1081,7 @@ function! s:MemvwrStateStr()
          \ , printf("%-*s", 32, 's:memvwr_cursor_match_col:')           . s:memvwr_cursor_match_col
          \ , printf("%-*s", 32, 's:memvwr_cursor_match_len:')           . s:memvwr_cursor_match_len
          \ , printf("%-*s", 32, 's:memvwr_last_valid_cursor_blob_idx:') . s:memvwr_last_valid_cursor_blob_idx
+         \ , printf("%-*s", 32, 's:memvwr_byte_jump:')                  . s:memvwr_byte_jump
          \ , printf("%-*s", 32, 's:memvwr_is_little_endian:')           . s:memvwr_is_little_endian
          \ , printf("%-*s", 32, 's:memvwr_win_info_name:')              . s:memvwr_win_info_name
          \ , printf("%-*s", 32, 's:memvwr_win_info_bufnr:')             . s:memvwr_win_info_bufnr
@@ -1095,10 +1100,10 @@ function! s:MemvwrStateStr()
          \ , printf("%-*s", 32, 's:f64_exponent:')                      . s:f64_exponent
          \ , printf("%-*s", 32, 's:f64_mantissa:')                      . s:f64_mantissa
          \ , printf("%-*s", 32, 's:f64_type:')                          . s:f64_type
-         \ , printf("%-*s", 32, 's:memvwr_edit_byte_info:')             . string(s:memvwr_edit_byte_info)
-         \ , printf("%-*s", 32, 's:memvwr_edit_byte_new_val:')          . s:memvwr_edit_byte_new_val
-         \ , printf("%-*s", 32, 's:memvwr_edit_byte_prev_val:')         . s:memvwr_edit_byte_prev_val
-         \ , printf("%-*s", 32, 's:memvwr_edit_byte_prev_bufline:')     . s:memvwr_edit_byte_prev_val
+         \ , printf("%-*s", 32, 's:memvwr_edited_byte_info:')           . string(s:memvwr_edited_byte_info)
+         \ , printf("%-*s", 32, 's:memvwr_edited_byte_prev_val:')       . s:memvwr_edited_byte_prev_val
+         \ , printf("%-*s", 32, 's:memvwr_edit_mode_info:')             . string(s:memvwr_edit_mode_info)
+         \ , printf("%-*s", 32, 's:memvwr_edit_mode_prev_bufline:')     . s:memvwr_edit_mode_prev_bufline
          \ ])
 
   return l:lines
@@ -1191,40 +1196,24 @@ command! MemvwrTest call s:MemvwrOpen() | call MemvwrFromBlob(s:memvwr_test_blob
 "============================================================
 " Editing the blob
 "============================================================
-function! s:MemvwrEditByte(idx, value)
-  let l:value_num = type(a:value) == v:t_number ? a:value : MemvwrStr2Nr(string(a:value))
-
-  let s:memvwr_edit_byte_info = MemvwrGetByteInfo(a:idx)
-  if empty(s:memvwr_edit_byte_info)
-    echomsg '[s:MemvwrEditByte] Invalid byte index argument (a:idx=' . a:idx . '). Aborting...'
-    return
-  endif
-
-  let s:memvwr_edit_byte_new_val      = l:value_num
-  let s:memvwr_edit_byte_prev_val     = s:memvwr_blob[s:memvwr_edit_byte_info[0]]
-  let s:memvwr_edit_byte_prev_bufline = getbufoneline(s:memvwr_bufnr, s:memvwr_edit_byte_info[1])
-
-  if s:MemvwrCheckEditedByte()
-    call s:MemvwrWriteEditedByte()
-    call s:MemvwrUIUpdate()
-  endif
-endfunction
-
 function! s:MemvwrToggleLastEditedByte()
-  if empty(s:memvwr_edit_byte_info)
+  if empty(s:memvwr_edited_byte_info)
     echomsg '[s:MemvwrToggleLastEditedByte] No byte was edited yet. Aborting...'
     return
   endif
-  call s:MemvwrEditByte(s:memvwr_edit_byte_info[0], s:memvwr_edit_byte_prev_val)
+  call MemvwrEditByte(s:memvwr_edited_byte_info[0], s:memvwr_edited_byte_prev_val)
+  call MemvwrSetCursorToByte(s:memvwr_edited_byte_info[0])
 endfunction
 
 function! s:MemvwrEditByteModeEnter()
-  let s:memvwr_edit_byte_info         = MemvwrGetByteInfo(s:memvwr_last_valid_cursor_blob_idx)
-  let s:memvwr_edit_byte_new_val      = -1
-  let s:memvwr_edit_byte_prev_val     = s:memvwr_blob[s:memvwr_edit_byte_info[0]]
-  let s:memvwr_edit_byte_prev_bufline = getbufoneline(s:memvwr_bufnr, s:memvwr_edit_byte_info[1])
+  let s:memvwr_edit_mode_info = MemvwrGetByteInfo(s:memvwr_last_valid_cursor_blob_idx)
+  if empty(s:memvwr_edit_mode_info)
+    echomsg '[s:MemvwrEditByteModeEnter] Empty byte info from idx=' . s:memvwr_last_valid_cursor_blob_idx . '. Aborting...'
+    return
+  endif
+  let s:memvwr_edit_mode_prev_bufline = getbufoneline(s:memvwr_bufnr, s:memvwr_edit_mode_info[1])
 
-  call cursor(s:memvwr_edit_byte_info[1], s:memvwr_edit_byte_info[2])
+  call cursor(s:memvwr_edit_mode_info[1], s:memvwr_edit_mode_info[2])
   call s:MemvwrUIUpdate()
   call matchaddpos('IncSearch', [[s:memvwr_cursor_line, s:memvwr_cursor_col, s:memvwr_fmt_width]])
 
@@ -1239,26 +1228,29 @@ function! s:MemvwrEditByteModeEnter()
     autocmd InsertCharPre        <buffer> call s:MemvwrEditByteModeCharPre()
     autocmd CursorMovedI         <buffer> call s:MemvwrEditByteModeMovedI()
     inoremap            <silent> <buffer> <CR> <Esc>
+    inoremap            <silent> <buffer> <Del> <Nop>
   augroup END
 endfunction
 
 function! s:MemvwrEditByteModeLeave()
-  call cursor(s:memvwr_edit_byte_info[1], s:memvwr_edit_byte_info[2])
+  call cursor(s:memvwr_edit_mode_info[1], s:memvwr_edit_mode_info[2])
   let l:byte_str = expand('<cword>')
+  let l:new_val = MemvwrStr2Nr(l:byte_str, s:memvwr_fmt_base)
 
-  let s:memvwr_edit_byte_new_val = MemvwrStr2Nr(l:byte_str, s:memvwr_fmt_base)
-  if s:MemvwrCheckEditedByte()
-    call s:MemvwrWriteEditedByte()
-    call s:MemvwrUIUpdate()
-  else
-    " Rewriting the line to it's original form
-    call setbufline(s:memvwr_bufnr, s:memvwr_edit_byte_info[1], s:memvwr_edit_byte_prev_bufline)
+  let l:result = MemvwrEditByte(s:memvwr_edit_mode_info[0], l:new_val)
+  if l:result != 0
+    " Rewrite the line to it's original form
+    call setbufline(s:memvwr_bufnr, s:memvwr_edit_mode_info[1], s:memvwr_edit_mode_prev_bufline)
+    echohl WarningMsg | echo 'Error ' . l:result . ' while trying to edit byte at idx=' . s:memvwr_edit_mode_info[0] | echohl None
   endif
 
   let &showmode = s:save_showmode
-  echo ''
+  if l:result == 0 | echo '' | endif
   silent! autocmd! MemvwrEditingMode
   silent! iunmap <buffer> <CR>
+  silent! iunmap <buffer> <Del>
+  silent! execute 'stopinsert'
+  call s:MemvwrUIUpdate()
 endfunction
 
 " NOTE: see `:help InsertCharPre`
@@ -1275,50 +1267,50 @@ endfunction
 function! s:MemvwrEditByteModeMovedI()
   let l:cursor_line = line('.')
   let l:cursor_col  = col('.')
-  if   l:cursor_line != s:memvwr_edit_byte_info[1]
-  \ || l:cursor_col > (s:memvwr_edit_byte_info[2] + s:memvwr_fmt_width - 1)
-  \ || l:cursor_col < (s:memvwr_edit_byte_info[2])
+  if   l:cursor_line != s:memvwr_edit_mode_info[1]
+  \ || l:cursor_col > (s:memvwr_edit_mode_info[2] + s:memvwr_fmt_width - 1)
+  \ || l:cursor_col < (s:memvwr_edit_mode_info[2])
 
-    call cursor(s:memvwr_edit_byte_info[1], s:memvwr_edit_byte_info[2])
+    call cursor(s:memvwr_edit_mode_info[1], s:memvwr_edit_mode_info[2])
   endif
 endfunction
 
-function! s:MemvwrCheckEditedByte()
-  let l:result = 1
+" Return 0 if a byte edit atempt is valid, non-zero otherwise.
+function! s:MemvwrCheckByteEdit(byte_info, prev_val, new_val)
+  let l:result = 0
 
-  if empty(s:memvwr_edit_byte_info)
-    echomsg '[s:MemvwrCheckEditedByte] Editing byte info is empty. Probably caused by an invalid blob index.'
-    let l:result = 0
+  if empty(a:byte_info)
+    echomsg '[s:MemvwrCheckByteEdit] Editing byte info is empty. Probably caused by an invalid blob index.'
+    let l:result = 1
 
-  elseif s:memvwr_edit_byte_new_val < 0 || s:memvwr_edit_byte_new_val > 255
-    echomsg '[s:MemvwrCheckEditedByte] Invalid new value (' . s:memvwr_edit_byte_new_val . ').'
-    let l:result = 0
+  elseif a:new_val < 0 || a:new_val > 255
+    echomsg '[s:MemvwrCheckByteEdit] Invalid new value (' . a:new_val . ').'
+    let l:result = 2
 
-  elseif s:memvwr_edit_byte_new_val == s:memvwr_edit_byte_prev_val
-    echomsg '[s:MemvwrCheckEditedByte] New value and previous value are the same (' . s:memvwr_edit_byte_new_val . ').'
-    let l:result = 0
-
+  elseif a:new_val == a:prev_val
+    echomsg '[s:MemvwrCheckByteEdit] New value and previous value are the same (' . a:new_val . ').'
+    let l:result = 3
   endif
 
   return l:result
 endfunction
 
 " Update the blob value, and the byte/ASCII representation in the buffer.
-" NOTE: should be called after a `s:MemvwrCheckEditedByte()`.
-function! s:MemvwrWriteEditedByte()
+" NOTE: should be called after a `s:MemvwrCheckByteEdit()`.
+function! s:MemvwrCommitByteEdit(byte_info, new_val)
   " info list = [blob idx, line, bytes col, ascii col]
   " columns start at col 1, so -1 for using them as string indexes:
-  let l:blob_idx  = s:memvwr_edit_byte_info[0]
-  let l:line      = s:memvwr_edit_byte_info[1]
-  let l:bytes_col = s:memvwr_edit_byte_info[2] - 1
-  let l:ascii_col = s:memvwr_edit_byte_info[3] - 1
-  let l:byte_bufline = s:memvwr_edit_byte_prev_bufline
+  let l:blob_idx  = a:byte_info[0]
+  let l:line      = a:byte_info[1]
+  let l:bytes_col = a:byte_info[2] - 1
+  let l:ascii_col = a:byte_info[3] - 1
+  let l:byte_bufline = getbufoneline(s:memvwr_bufnr, l:line)
 
-  let s:memvwr_blob[l:blob_idx] = s:memvwr_edit_byte_new_val
+  let s:memvwr_blob[l:blob_idx] = a:new_val
 
   " Reconstruct the buffer line with the edited byte
-  let l:byte_str   = printf(s:memvwr_format_str_bytes, s:memvwr_edit_byte_new_val)
-  let l:ascii_char = (s:memvwr_edit_byte_new_val >= 33 && s:memvwr_edit_byte_new_val <= 126) ? nr2char(s:memvwr_edit_byte_new_val) : '.'
+  let l:byte_str   = printf(s:memvwr_format_str_bytes, a:new_val)
+  let l:ascii_char = (a:new_val >= 33 && a:new_val <= 126) ? nr2char(a:new_val) : '.'
 
   " Edit the line string replacing the old value and ASCII byte representation with the new one
   let l:new_byte_line_str  = slice(l:byte_bufline, 0, l:bytes_col)
@@ -1328,48 +1320,6 @@ function! s:MemvwrWriteEditedByte()
   let l:new_byte_line_str .= slice(l:byte_bufline, l:ascii_col + 1)
 
   call setbufline(s:memvwr_bufnr, l:line, l:new_byte_line_str)
-endfunction
-
-"------------------------------
-" Dirty buffer
-"
-" Parse the value of the byte representation in the buffer of the given blob index,
-" and update the blob value and ASCII representation.
-function! s:MemvwrWriteDirtyByte(idx)
-  let s:memvwr_edit_byte_info = MemvwrGetByteInfo(a:idx)
-
-  if empty(s:memvwr_edit_byte_info)
-    echomsg '[s:MemvwrWriteDirtyByte] Invalid byte index argument (a:idx=' . a:idx . '). Aborting...'
-    return
-  endif
-
-  let s:memvwr_edit_byte_prev_val     = s:memvwr_blob[s:memvwr_edit_byte_info[0]]
-  let s:memvwr_edit_byte_prev_bufline = getbufoneline(s:memvwr_bufnr, s:memvwr_edit_byte_info[1])
-
-  " Parsing the byte value from the buffer line
-  let l:line      = l:byte_info[1]
-  let l:bytes_col = l:byte_info[2] - 1
-  let l:ascii_col = l:byte_info[3] - 1
-
-  let l:byte_str = slice(s:memvwr_edit_byte_prev_bufline, l:bytes_col, l:bytes_col + s:memvwr_fmt_width)
-  if l:byte_str[0] == '0' && (s:memvwr_fmt_base == 10 || s:memvwr_fmt_base == 8)
-    if l:byte_str[1] == '0'
-      let l:byte_str = '  ' . l:byte_str[2]
-    else
-      let l:byte_str = ' ' . l:byte_str[1 :]
-    endif
-  endif
-  let l:value_num = MemvwrStr2Nr(trim(l:byte_str), s:memvwr_fmt_base)
-
-  let s:memvwr_edit_byte_new_val = l:value_num
-
-  if s:MemvwrCheckEditedByte()
-    call s:MemvwrWriteEditedByte()
-    call s:MemvwrUIUpdate()
-  else
-    " Rewriting the line to it's original form
-    call setbufline(s:memvwr_bufnr, s:memvwr_edit_byte_info[1], s:memvwr_edit_byte_prev_bufline)
-  endif
 endfunction
 
 
@@ -1383,6 +1333,10 @@ function! MemvwrFromBlob(blob, start_addr, bytes_per_row=16, fmt='x', addr_style
     return
   endif
 
+  if !bufexists(s:memvwr_bufnr)
+    call s:MemvwrOpen()
+  endif
+
   " Save (and normalize) arguments
   let s:memvwr_blob          = a:blob
   let s:memvwr_blob_len      = l:blob_len
@@ -1390,6 +1344,8 @@ function! MemvwrFromBlob(blob, start_addr, bytes_per_row=16, fmt='x', addr_style
   let s:memvwr_bytes_per_row = (a:bytes_per_row > 0) ? a:bytes_per_row : 1
   let s:memvwr_fmt           = a:fmt
   let s:memvwr_addr_style    = a:addr_style
+  let s:memvwr_edited_byte_info = []
+  let s:memvwr_last_valid_cursor_blob_idx = 0
 
   " Update timestamp, format and header strings, and the bytes and ASCII fields start column
   let s:memvwr_timestamp = strftime("%T")
@@ -1465,10 +1421,54 @@ function! MemvwrWriteToFile(fname='')
   call writefile(s:memvwr_blob, l:fname, 'bs')
 endfunction
 
+" Return non-zero on fail or invalid arguments.
+" If notify == 1, store info about the edited byte, to be used by s:MemvwrToggleLastEditedByte().
+" If notify != 1, don't store or overwrite previous edit info, while also skipping callback call.
+" NOTE: the callback function is meant to be used with things like GDB's set command,
+"       for now, to poke a byte in the debuggee: g:Memvwr_edit_byte_cb(ABS_ADDR, NEW_VAL).
+function! MemvwrEditByte(idx, new_val, notify=1)
+  let l:result = 0
+  let l:byte_info = MemvwrGetByteInfo(a:idx)
+
+  if empty(l:byte_info)
+    echomsg '[MemvwrEditByte] Invalid byte index argument (a:idx=' . a:idx . '). Aborting...'
+    let l:result = -1
+
+  else
+    " info list = [blob idx, line, bytes col, ascii col]
+    let l:new_val  = type(a:new_val) == v:t_string ? MemvwrStr2Nr(a:new_val) : a:new_val
+    let l:prev_val = s:memvwr_blob[l:byte_info[0]]
+
+    let l:result = s:MemvwrCheckByteEdit(l:byte_info, l:prev_val, l:new_val)
+    if l:result == 0
+      call s:MemvwrCommitByteEdit(l:byte_info, l:new_val)
+      call s:MemvwrUIUpdate()
+
+      if a:notify == 1
+        let s:memvwr_edited_byte_info = l:byte_info
+        let s:memvwr_edited_byte_prev_val = l:prev_val
+        " Pass byte edit context information to callback
+        if exists('g:Memvwr_edit_byte_cb') && type(g:Memvwr_edit_byte_cb) == v:t_func
+          call g:Memvwr_edit_byte_cb(#{
+                \   idx: l:byte_info[0]
+                \ , abs_addr: s:memvwr_start_addr + l:byte_info[0]
+                \ , prev_val: l:prev_val
+                \ , new_val: l:new_val
+                \ })
+        endif
+      elseif !empty(s:memvwr_edited_byte_info) && l:byte_info[0] == s:memvwr_edited_byte_info[0]
+        let s:memvwr_edited_byte_info = []
+      endif
+    endif
+  endif
+
+  return l:result
+endfunction
+
 " Return a dictionary containing all state and config variables, similar
 " to `getwininfo()`, or return them individually.
 " NOTE: The returned dictionary is a new allocation, but s:memvwr_blob and
-"       s:memvwr_edit_byte_info are passed by reference in both cases.
+"       s:memvwr_edited_byte_info are passed by reference in both cases.
 "       See `:help blob-modification` and `:help list-modification`
 function! MemvwrGetInfo(key='all')
   let l:result = {}
@@ -1524,6 +1524,8 @@ function! MemvwrGetInfo(key='all')
       let l:result = s:memvwr_cursor_match_len
     elseif a:key == 'last_valid_cursor_blob_idx'
       let l:result = s:memvwr_last_valid_cursor_blob_idx
+    elseif a:key == 'byte_jump'
+      let l:result = s:memvwr_byte_jump
     elseif a:key == 'is_little_endian'
       let l:result = s:memvwr_is_little_endian
     elseif a:key == 'win_info_name'
@@ -1542,6 +1544,8 @@ function! MemvwrGetInfo(key='all')
       let l:result = s:memvwr_popup_inspector_name
     elseif a:key == 'popup_inspector_bufnr'
       let l:result = s:memvwr_popup_inspector_bufnr
+    elseif a:key == 'popup_inspector_winid'
+      let l:result = s:memvwr_popup_inspector_winid
     elseif a:key == 'f32_sign'
       let l:result = s:f32_sign
     elseif a:key == 'f32_exponent'
@@ -1558,14 +1562,14 @@ function! MemvwrGetInfo(key='all')
       let l:result = s:f64_mantissa
     elseif a:key == 'f64_type'
       let l:result = s:f64_type
-    elseif a:key == 'editing_byte_info'
-      let l:result = s:memvwr_edit_byte_info
-    elseif a:key == 'editing_byte_new_val'
-      let l:result = s:memvwr_edit_byte_new_val
-    elseif a:key == 'editing_byte_prev_val'
-      let l:result = s:memvwr_edit_byte_prev_val
-    elseif a:key == 'editing_byte_prev_bufline'
-      let l:result = s:memvwr_edit_byte_prev_bufline
+    elseif a:key == 'edited_byte_info'
+      let l:result = s:memvwr_edited_byte_info
+    elseif a:key == 'edited_byte_prev_val'
+      let l:result = s:memvwr_edited_byte_prev_val
+    elseif a:key == 'edit_mode_info'
+      let l:result = s:memvwr_edit_mode_info
+    elseif a:key == 'edit_mode_prev_bufline'
+      let l:result = s:memvwr_edit_mode_prev_bufline
     else
       echomsg '[MemvwrGetInfo] Invalid key argument "' . a:key . '".'
     endif
@@ -1597,6 +1601,7 @@ function! MemvwrGetInfo(key='all')
           \ , 'cursor_match_col': s:memvwr_cursor_match_col
           \ , 'cursor_match_len': s:memvwr_cursor_match_len
           \ , 'last_valid_cursor_blob_idx': s:memvwr_last_valid_cursor_blob_idx
+          \ , 'byte_jump': s:memvwr_byte_jump
           \ , 'is_little_endian': s:memvwr_is_little_endian
           \ , 'win_info_name': s:memvwr_win_info_name
           \ , 'win_info_bufnr': s:memvwr_win_info_bufnr
@@ -1615,10 +1620,10 @@ function! MemvwrGetInfo(key='all')
           \ , 'f64_exponent': s:f64_exponent
           \ , 'f64_mantissa': s:f64_mantissa
           \ , 'f64_type': s:f64_type
-          \ , 'editing_byte_info': s:memvwr_edit_byte_info
-          \ , 'editing_byte_new_val': s:memvwr_edit_byte_new_val
-          \ , 'editing_byte_prev_val': s:memvwr_edit_byte_prev_val
-          \ , 'editing_byte_prev_bufline': s:memvwr_edit_byte_prev_bufline
+          \ , 'edited_byte_info': s:memvwr_edited_byte_info
+          \ , 'edited_byte_prev_val': s:memvwr_edited_byte_prev_val
+          \ , 'edit_mode_info': s:memvwr_edit_mode_info
+          \ , 'edit_mode_prev_bufline': s:memvwr_edit_mode_prev_bufline
           \ }
   endif
 
@@ -1802,8 +1807,8 @@ command!          MemvwrDI      call s:MemvwrWinInfoOpen()
 command! -nargs=1 -complete=file MemvwrFopen  call s:MemvwrOpen() | call MemvwrFromFile(<q-args>, 0, s:memvwr_bytes_per_row, s:memvwr_fmt, s:memvwr_addr_style)
 command! -nargs=? -complete=file MemvwrFwrite call MemvwrWriteToFile(<q-args>)
 
-command! -nargs=+ MemvwrEditByte       call s:MemvwrEditByte(<f-args>)
-command!          MemvwrToggleLastEdit call s:MemvwrToggleLastEditedByte() | call MemvwrSetCursorToByte(s:memvwr_edit_byte_info[0])
+command! -nargs=+ MemvwrEditByte       call MemvwrEditByte(<f-args>)
+command!          MemvwrToggleLastEdit call s:MemvwrToggleLastEditedByte()
 command! -nargs=1 MemvwrByteJump       call MemvwrSetCursorToByte(<q-args>)
 
 command! MemvwrPopinfo            call s:MemvwrPopupOpenInfo()

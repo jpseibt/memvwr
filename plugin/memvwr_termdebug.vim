@@ -17,17 +17,23 @@ let g:loaded_memvwr_termdebug = 1
 " [_] memvwr update solution, aware of current address space. Currently, there is a refresh command that
 "  ^  should work even in different stack frames, as the start and stop addressess are normalized.
 " NOTE: maybe an option to re-TdbgSetMemvwr() on each breakpoint.
-" [ ] look into GDB/MI interface (https://sourceware.org/gdb/current/onlinedocs/gdb.html/GDB_002fMI.html).
+" [o] look into GDB/MI interface (https://sourceware.org/gdb/current/onlinedocs/gdb.html/GDB_002fMI.html).
+" [o] poke memory of debuggee (termdebug).
+" [ ] improve MI msg parsing and command args.
+" [ ] validate and improve runtime `termdebug.vim` patches.
 
 let s:gdb_dump_is_little_endian = 1
-let s:set_cursor_to_blob_idx = -1
 
+" -2 will trigger a call to MemvwrRestoreLastValidCursor(win_getid()) after seting a new Memvwr
+let s:set_cursor_to_blob_idx = -1
 let s:last_byte_count = 0
 let s:last_start_addr_hex_str = ''
 let s:last_stop_addr_hex_str  = ''
 
 " Uses GDB's `dump binary ...` and read it from disk
 function! s:MemvwrTdbgSetView(start_addr, byte_count)
+  let s:poke_entries = {}
+
   "------------------------------
   " Normalize START and STOP address
   "
@@ -103,6 +109,9 @@ function! s:MemvwrTdbgSetView(start_addr, byte_count)
   if s:set_cursor_to_blob_idx >= 0
     call MemvwrSetCursorToByte(s:set_cursor_to_blob_idx)
     let s:set_cursor_to_blob_idx = -1
+  elseif s:set_cursor_to_blob_idx == -2
+    call MemvwrRestoreLastValidCursor(win_getid())
+    let s:set_cursor_to_blob_idx = -1
   endif
 endfunction
 
@@ -110,35 +119,184 @@ endfunction
 "==================================================
 " Termdebug's GDB/MI Hook
 "==================================================
-" $VIMRUNTIME/pack/dist/opt/termdebug/plugin/termdebug.vim:
+" -> PATCHING Neovim's $VIMRUNTIME/pack/dist/opt/termdebug/plugin/termdebug.vim:
+" NOTE: Add declaration and initialization of mi_token and mi_callbacks:
 " ` ...
+" let s:parsing_disasm_msg = 0
+" let s:asm_lines = []
+" let s:asm_addr = ''
+"
 " #ADD
-" func TermDebugSendCommandInternal(cmd)
-"   call s:SendCommand(a:cmd)
+" let s:mi_token = 0
+" let s:mi_callbacks = {}
+" #END
+" ...
+"
+" func s:StartDebug_internal(dict)
+"   ...
+"   let s:asmbufnr = 0
+"   let s:varwin = 0
+"   let s:varbufnr = 0
+"
+" #ADD
+"   let s:mi_token = 0
+"   let s:mi_callbacks = {}
+" #END
+"   if exists('#User#TermdebugStartPre')
+"   ... `
+"
+" NOTE: Add new global TermDebugSendMICommand() function:
+" ` ...
+" " Send a command to gdb.  "cmd" is the string without line terminator.
+" func s:SendCommand(cmd)
+"   ...
+" endfunc
+"
+" #ADD
+" " Send GDB/MI command and add option to setup a callback function
+" " with the MI result record.
+" " Returns the command token number used.
+" func TermDebugSendMICommand(cmd, callback=v:null)
+"   let s:mi_token += 1
+"   let token = string(s:mi_token)
+"   if type(a:callback) == v:t_func
+"     let s:mi_callbacks[token] = a:callback
+"   endif
+"   call s:SendCommand($'{token}{trim(a:cmd)}')
+"   return s:mi_token
 " endfunc
 " #END
 "
+" " This is global so that a user can create their mappings with this.
 " func TermDebugSendCommand(cmd)
-"  ...
-"
-" func s:CommOutput(job_id, msgs, event)
-"  ...
-"  elseif msg =~ '^\^done,variables='
-"  call s:HandleVariablesMsg(msg)
-" #ADD
-"  elseif msg =~ '^\^done,memory='
-"    call MemvwrTdbgGDBCommOutput(msg)
-" #END
-"  endif
-"  ... `
-"
-" Example msg_str from GDB/MI:
-"   ^done,memory=[{begin="0xbffff154",offset="0x00000000",end="0xbffff15e",contents="01000000020000000300"}]
-"
+"   ... `
 
-" NOTE: for now, this function is only called from `termdebug.vim -> CommOutput()`
-function! MemvwrTdbgGDBCommOutput(msg_str)
+" NOTE: Edit s:CommOutput() to check for tokenized MI messages
+"       that have a callback value pair:
+" ` ...
+" func s:CommOutput(job_id, msgs, event)
+"   ...
+" #CHANGE
+"       if msg =~ '^\(\*stopped\|\*running\|=thread-selected\)'
+"         call s:HandleCursor(msg)
+" #TO
+"       let caret_idx = stridx(msg, '^')
+"       let token = caret_idx > 0 ? msg[: caret_idx-1] : ''
+"       if !empty(token) && has_key(s:mi_callbacks, token)
+"         let Cb = remove(s:mi_callbacks, token)
+"         call Cb(msg)
+"       elseif msg =~ '^\(\*stopped\|\*running\|=thread-selected\)'
+"         call s:HandleCursor(msg)
+" #END
+"   ... `
+
+" -> PATCHING Vim's (Vim9) $VIMRUNTIME/pack/dist/opt/termdebug/plugin/termdebug.vim:
+" NOTE: Add declaration and initialization of mi_token and mi_callbacks:
+" ` ...
+" var saved_minus_map: dict<any>
+"
+" @ADD
+" var mi_token: number
+" var mi_callbacks: dict<func>
+" @END
+"
+" def InitScriptVariables()
+"   ...
+"
+"   saved_K_map = maparg('K', 'n', false, true)
+"   saved_plus_map = maparg('+', 'n', false, true)
+"   saved_minus_map = maparg('-', 'n', false, true)
+"   saved_visual_K_map = maparg('K', 'x', false, true)
+"
+" @ADD
+"   mi_token = 0
+"   mi_callbacks = {}
+" @END
+"
+"   if has('menu')
+"     saved_mousemodel = &mousemodel
+"   endif
+" enddef
+"
+" def SanityCheck(): bool
+"   ... `
+
+" NOTE: Add new global TermDebugSendMICommand() function:
+" ` ...
+" # Send a command to gdb.  "cmd" is the string without line terminator.
+" def SendCommand(cmd: string)
+"   ...
+" enddef
+"
+" # Interrupt or stop the program
+" def StopCommand()
+"   ...
+" enddef
+"
+" # Continue the program
+" def ContinueCommand()
+"   ...
+" enddef
+"
+" @ADD
+" # Send GDB/MI command and add option to setup a callback function
+" # with the MI result record.
+" # Returns the command token number used.
+" def g:TermDebugSendMICommand(cmd: string, callback: func = null_function): number
+"   mi_token += 1
+"   var token = string(mi_token)
+"   if callback != null_function
+"     mi_callbacks[token] = callback
+"   endif
+"   SendCommand($'{mi_token}{trim(cmd)}')
+"   return mi_token
+" enddef
+" @END
+"
+" # This is global so that a user can create their mappings with this.
+" def g:TermDebugSendCommand(cmd: string)
+"   if way is Way.Prompt
+"   ... `
+
+" NOTE: Edit CommOutput() to check for tokenized MI messages
+"       that have a callback value pair:
+" ` ...
+" # Handle a message received from gdb on the GDB/MI interface.
+" def CommOutput(chan: channel, message: string)
+"   ...
+" @CHANGE
+"     elseif msg != ''
+"       if msg =~ '^\(\*stopped\|\*running\|=thread-selected\)'
+"         HandleCursor(msg)
+" @TO
+"     elseif msg != ''
+"       var caret_idx = stridx(msg, '^')
+"       var token = caret_idx > 0 ? msg[: caret_idx - 1] : ''
+"       if !empty(token) && has_key(mi_callbacks, token)
+"         var Cb = remove(mi_callbacks, token)
+"         call Cb(msg)
+"       elseif msg =~ '^\(\*stopped\|\*running\|=thread-selected\)'
+"         HandleCursor(msg)
+" @END
+"   ... `
+
+
+" Example msg_str from GDB/MI:
+"   {token}^done,memory=[{begin="0xbffff154",offset="0x00000000",end="0xbffff15e",contents="01000000020000000300"}]
+
+" NOTE: this function is only called from `termdebug.vim -> CommOutput()`
+function! s:MemvwrTdbgGDBCommOutput(msg_str)
+  "echomsg '~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~'
+  "echomsg '[s:MemvwrTdbgGDBCommOutput] a:msg_str: ' . a:msg_str
+  "echomsg '~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~'
+
+  if a:msg_str[stridx(a:msg_str, '^') :] =~ '^\^error'
+    echomsg '[s:MemvwrTdbgGDBCommOutput] error message received from GDB: ' . a:msg_str
+    return
+  endif
+
   " Parse the MI output into a dict
+  " TODO: need to be more careful when filling the dict
   let l:dict = {}
 
   let l:begin_idx_start = matchend(a:msg_str, 'begin="')
@@ -173,42 +331,97 @@ function! MemvwrTdbgGDBCommOutput(msg_str)
   if s:set_cursor_to_blob_idx >= 0
     call MemvwrSetCursorToByte(s:set_cursor_to_blob_idx)
     let s:set_cursor_to_blob_idx = -1
+  elseif s:set_cursor_to_blob_idx == -2
+    call MemvwrRestoreLastValidCursor(win_getid())
+    let s:set_cursor_to_blob_idx = -1
   endif
 endfunction
 
 function! s:MemvwrTdbgSetViewComm(start_addr, bytes)
-  let l:gdb_cmd = printf("interpreter-exec mi \"-data-read-memory-bytes %s %d\"", a:start_addr, a:bytes)
-  call TermDebugSendCommandInternal(l:gdb_cmd)
-  " if the command succeeds, termdebug should forward the output msg from GDB/MI using MemvwrTdbgGDBCommOutput()
+  let s:poke_entries = {}
+
+  let l:gdb_cmd = printf('-data-read-memory-bytes "%s" %d', a:start_addr, a:bytes)
+  call TermDebugSendMICommand(l:gdb_cmd, function('<SID>MemvwrTdbgGDBCommOutput'))
+  " if the command succeeds, termdebug should forward the GDB/MI result record using MemvwrTdbgGDBCommOutput(msg)
 endfunction
 
+"------------------------------
+" Poking debuggee memory
+"
+let s:poke_entries = {} " Stored context for validation and rollback (if needed)
+
+" Used as the function callback in g:Memvwr_edit_byte_cb.
+" Setup byte poke entry and GDB command for it. Validated in s:MemvwrTdbgCheckPoke().
+" NOTE: no argument checking here, as the callback is called only after after
+"       memvwr.vim > s:MemvwrCheckEditedByte().
+" NOTE: Context dict keys-values: { idx, abs_addr, prev_val, new_val },
+"       see memvwr.vim > s:MemvwrWriteEditedByte().
+function! s:MemvwrTdbgPokeByte(ctx)
+  if exists(':MemvwrTdbgComm')
+    let l:gdb_cmd = printf("-data-evaluate-expression \"*(unsigned char*)0x%x = 0x%02x\"", a:ctx['abs_addr'], a:ctx['new_val'])
+    let l:token = TermDebugSendMICommand(l:gdb_cmd, function('<SID>MemvwrTdbgCheckPoke'))
+    let s:poke_entries[string(l:token)] = a:ctx
+  else
+    let l:gdb_cmd = printf("set *(unsigned char*)0x%x = 0x%02x", a:ctx['abs_addr'], a:ctx['new_val'])
+    call TermDebugSendCommand(l:gdb_cmd)
+    " can only hope it works
+    echomsg '[s:MemvwrTdbgPokeByte] Unable to check if the memory poke succeeded.'
+    echohl WarningMsg | echo 'UNABLE TO CHECK POKE! If an error message appear, revert the Memvwr last edited byte with [u] or run :MemvwrTdbgRefresh' | echohl None
+  endif
+endfunction
+
+function! s:MemvwrTdbgCheckPoke(msg_str)
+  "echomsg '~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~'
+  "echomsg '[s:MemvwrTdbgCheckPoke] msg_str: ' . a:msg_str
+  "echomsg '~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~'
+
+  let l:caret_idx = stridx(a:msg_str, '^')
+  let l:token = l:caret_idx > 0 ? a:msg_str[: l:caret_idx-1] : ''
+
+  if !empty(l:token) && has_key(s:poke_entries, l:token)
+    let l:poke_ctx = remove(s:poke_entries, l:token)
+
+    if a:msg_str[l:caret_idx :] =~ '^\^error'
+      " Rollback byte edit and set a:notify=0
+      call MemvwrEditByte(l:poke_ctx['idx'], l:poke_ctx['prev_val'], 0)
+      echomsg '[s:MemvwrTdbgCheckPoke] byte edit rolledback: ' . string(l:poke_ctx)
+    else
+      " Byte edit was successful...
+    endif
+  else
+    " Something is off. Just ignore for now...
+  endif
+endfunction
 
 "------------------------------
 " Commands and maps
 "
 function! s:MemvwrTdbgRefresh(use_gdb_comm)
   if empty(s:last_start_addr_hex_str) | return | endif
-  let l:keep_curr_winid = win_getid()
+  " sentinel value [-2] to trigger MemvwrRestoreLastValidCursor(win_getid())
+  let s:set_cursor_to_blob_idx = -2
   if !a:use_gdb_comm
     call s:MemvwrTdbgSetView(s:last_start_addr_hex_str, s:last_byte_count)
   else
     call s:MemvwrTdbgSetViewComm(s:last_start_addr_hex_str, s:last_byte_count)
   endif
-  call MemvwrRestoreLastValidCursor(l:keep_curr_winid)
 endfunction
 
 function! s:MemvwrTdbgSetup()
+  " Wire callback for Memvwr byte editing
+  let g:Memvwr_edit_byte_cb = function('<SID>MemvwrTdbgPokeByte')
+
   command! -nargs=+ MemvwrTdbg        let s:set_cursor_to_blob_idx = 0   | call s:MemvwrTdbgSetView(<f-args>)
   command! -range=0 MemvwrTdbgThis    let s:set_cursor_to_blob_idx = 0   | call s:MemvwrTdbgSetView(s:GetVisualOrCursorArea(<range>), '1024')
   command! -range=0 MemvwrTdbgAround  let s:set_cursor_to_blob_idx = 512 | call s:MemvwrTdbgSetView(s:GetVisualOrCursorArea(<range>) . '-512', '1024')
-  command!          MemvwrTdbgRefresh let s:set_cursor_to_blob_idx = -1  | call s:MemvwrTdbgRefresh(0)
+  command!          MemvwrTdbgRefresh call s:MemvwrTdbgRefresh(0)
 
   " Check if it is possible to hook into the termdebug GDB/MI communication setup
-  if exists('*TermDebugSendCommandInternal')
-    command! -nargs=+ MemvwrTdbgComm        let s:set_cursor_to_blob_idx = 0   | call s:MemvwrTdbgSetViewComm(<f-args>) 
-    command! -range=0 MemvwrTdbgCommThis    let s:set_cursor_to_blob_idx = 0   | call s:MemvwrTdbgSetViewComm(s:GetVisualOrCursorArea(<range>), '1024') 
-    command! -range=0 MemvwrTdbgCommAround  let s:set_cursor_to_blob_idx = 512 | call s:MemvwrTdbgSetViewComm(s:GetVisualOrCursorArea(<range>) . '-512', '1024') 
-    command!          MemvwrTdbgCommRefresh let s:set_cursor_to_blob_idx = -1  | call s:MemvwrTdbgRefresh(1)
+  if exists('*TermDebugSendMICommand')
+    command! -nargs=+ MemvwrTdbgComm        let s:set_cursor_to_blob_idx = 0   | call s:MemvwrTdbgSetViewComm(<f-args>)
+    command! -range=0 MemvwrTdbgCommThis    let s:set_cursor_to_blob_idx = 0   | call s:MemvwrTdbgSetViewComm(s:GetVisualOrCursorArea(<range>), '1024')
+    command! -range=0 MemvwrTdbgCommAround  let s:set_cursor_to_blob_idx = 512 | call s:MemvwrTdbgSetViewComm(s:GetVisualOrCursorArea(<range>) . '-512', '1024')
+    command!          MemvwrTdbgCommRefresh call s:MemvwrTdbgRefresh(1)
   endif
 
   if exists('#User#MemvwrTdbgSetup')
@@ -217,6 +430,10 @@ function! s:MemvwrTdbgSetup()
 endfunction
 
 function! s:MemvwrTdbgTearDown()
+  " Remove callback for Memvwr byte editing
+  unlet! g:Memvwr_edit_byte_cb
+  let s:poke_entries = {}
+
   delcommand MemvwrTdbg
   delcommand MemvwrTdbgThis
   delcommand MemvwrTdbgAround

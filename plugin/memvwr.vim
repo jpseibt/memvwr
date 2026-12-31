@@ -2,7 +2,7 @@
 " Author:      J. Paulo Seibt <jpseibt@gmail.com>
 " Created:     2026 Aug 10
 " License:     MIT (https://opensource.org/license/mit/)
-" Last Change: 2026 Oct 20
+" Last Change: 2026 Dec 31
 
 " ~ naz: started as part of my personal vimrc to be used as a dedicated
 "        memory viewer window for termdebug, inspired by the one present
@@ -13,6 +13,11 @@
 
 if exists('g:loaded_memvwr') | finish | endif
 let g:loaded_memvwr = 1
+
+"------------------------------
+" Debug
+"
+let s:debug = 0
 
 "============================================================
 " Memory Viewer (Memvwr)
@@ -111,6 +116,7 @@ let s:save_showmode = 1
 "
 let s:memvwr_is_little_endian = 1
 let s:memvwr_endianness_label = ['Big-Endian', 'Little-Endian']
+let s:memvwr_inspector_timer  = 0
 
 let s:memvwr_info_win_name  = '(MEMVWR -INFO WINDOW-)'
 let s:memvwr_info_win_bufnr = -1
@@ -186,6 +192,7 @@ function! s:MemvwrSetupBuf()
   setlocal buftype=nofile
   setlocal bufhidden=hide
   setlocal modifiable
+  setlocal matchpairs=
 
   augroup MemvwrWinAUG
     autocmd! * <buffer>
@@ -395,9 +402,17 @@ function! s:MemvwrUIUpdate()
     let s:memvwr_winid = win_getid()
     call s:MemvwrUpdateCursorState()
     call s:MemvwrCursorMatchByteAndASCII()
-    call s:MemvwrInfoWinUpdate()
-    call s:MemvwrPopupInspectorUpdate()
+
+    if s:memvwr_inspector_timer == 0 && (s:memvwr_popup_inspector_bufnr > 0 || (s:memvwr_info_win_bufnr > 0 && !empty(win_findbuf(s:memvwr_info_win_bufnr))))
+      let s:memvwr_inspector_timer = timer_start(0, function('<SID>MemvwrInspectorFlush'))
+    endif
   endif
+endfunction
+
+function! s:MemvwrInspectorFlush(timer_id)
+  let s:memvwr_inspector_timer = 0
+  call s:MemvwrInfoWinUpdate()
+  call s:MemvwrPopupInspectorUpdate()
 endfunction
 
 " Invalid cursor positions: - the last line in the buffer
@@ -465,14 +480,21 @@ function! s:MemvwrSetCursorToMatch()
   endif
 endfunction
 
+function! s:MemvwrByteJumpStep(delta)
+  let l:byte_info = MemvwrGetByteInfo(s:memvwr_last_valid_cursor_blob_idx + a:delta)
+  if !empty(l:byte_info)
+    call cursor(l:byte_info[1], l:byte_info[2])
+  endif
+endfunction
+
 function! s:MemvwrByteJumpToggle()
   if s:memvwr_byte_jump == 0
     let s:memvwr_byte_jump = 1
     let l:byte_info = MemvwrGetByteInfo(s:memvwr_last_valid_cursor_blob_idx)
     call cursor(l:byte_info[1], l:byte_info[2])
-    nnoremap <silent> <buffer> h     :<C-U>call MemvwrSetCursorToByte('-' . v:count1)<CR>
-    nnoremap <silent> <buffer> l     :<C-U>call MemvwrSetCursorToByte('+' . v:count1)<CR>
-    nnoremap <silent> <buffer> <Esc> :call <SID>MemvwrByteJumpToggle()<CR>
+    nnoremap <silent> <buffer> h     <Cmd>call <SID>MemvwrByteJumpStep(-v:count1)<CR>
+    nnoremap <silent> <buffer> l     <Cmd>call <SID>MemvwrByteJumpStep(v:count1)<CR>
+    nnoremap <silent> <buffer> <Esc> <Cmd>call <SID>MemvwrByteJumpToggle()<CR>
     echohl ModeMsg | echo '-- BYTE JUMP --' | echohl None
   else
     let s:memvwr_byte_jump = 0
@@ -584,8 +606,6 @@ function! s:MemvwrInfoWinUpdate()
     let l:lines = []
 
     if s:memvwr_cursor_is_valid
-      " TODO: consider doing this only when CursorHold (see `:help CursorHold`),
-      "       or see `:help timer`.
       let l:byte = s:memvwr_blob[s:memvwr_cursor_blob_idx]
       let l:ascii_char = (l:byte >= 32 && l:byte <= 126) ? printf("'%c'", l:byte) : 'N/P'
 
@@ -672,10 +692,12 @@ function! s:MemvwrInfoWinUpdate()
            \ ,        '  [r] edit byte mode'
            \ ,        '  [S] swap endianness'
            \ ,        '  [u] toggle last edited byte'
-           \ ,        '=> Debug State'
            \ ])
 
-    call extend(l:lines, s:MemvwrStateStr())
+    if s:debug != 0
+      call extend(l:lines, ['=> Debug State'])
+      call extend(l:lines, s:MemvwrStateStr())
+    endif
 
     " Overwrite in place and trim trailing lines to preserve scroll views across splits
     call setbufline(s:memvwr_info_win_bufnr, 1, l:lines)
@@ -885,7 +907,6 @@ function! s:MemvwrPopupInspectorUpdate()
     let l:win_height = 12
 
     if s:memvwr_cursor_is_valid
-      " TODO: consider doing this only when CursorHold (see `:help CursorHold`)
       let l:inspector_lines = []
 
       call extend(l:inspector_lines, [
@@ -1218,53 +1239,54 @@ function! s:MemvwrStateStr()
   let l:lines = []
 
   call extend(l:lines, [
-         \   printf("%-*s", 32, 's:memvwr_name:')                       . s:memvwr_name
-         \ , printf("%-*s", 32, 's:memvwr_bufnr:')                      . s:memvwr_bufnr
-         \ , printf("%-*s", 32, 's:memvwr_winid:')                      . s:memvwr_winid
-         \ , printf("%-*s", 32, 's:memvwr_blob:')                       . string(s:memvwr_blob)
-         \ , printf("%-*s", 32, 's:memvwr_blob_len:')                   . s:memvwr_blob_len
-         \ , printf("%-*s", 32, 's:memvwr_start_addr:')                 . s:memvwr_start_addr
-         \ , printf("%-*s", 32, 's:memvwr_bytes_per_row:')              . s:memvwr_bytes_per_row
-         \ , printf("%-*s", 32, 's:memvwr_fmt:')                        . s:memvwr_fmt
-         \ , printf("%-*s", 32, 's:memvwr_fmt_base:')                   . s:memvwr_fmt_base
-         \ , printf("%-*s", 32, 's:memvwr_fmt_width:')                  . s:memvwr_fmt_width
-         \ , printf("%-*s", 32, 's:memvwr_addr_style:')                 . s:memvwr_addr_style
-         \ , printf("%-*s", 32, 's:memvwr_header_str:')                 . s:memvwr_header_str
-         \ , printf("%-*s", 32, 's:memvwr_addr_label_cache:')           . s:memvwr_addr_label_cache
-         \ , printf("%-*s", 32, 's:memvwr_column_bytes:')               . s:memvwr_column_bytes
-         \ , printf("%-*s", 32, 's:memvwr_column_ascii:')               . s:memvwr_column_ascii
-         \ , printf("%-*s", 32, 's:memvwr_format_str_addr:')            . s:memvwr_format_str_addr
-         \ , printf("%-*s", 32, 's:memvwr_format_str_bytes:')           . s:memvwr_format_str_bytes
-         \ , printf("%-*s", 32, 's:memvwr_cursor_line:')                . s:memvwr_cursor_line
-         \ , printf("%-*s", 32, 's:memvwr_cursor_col:')                 . s:memvwr_cursor_col
-         \ , printf("%-*s", 32, 's:memvwr_cursor_is_valid:')            . s:memvwr_cursor_is_valid
-         \ , printf("%-*s", 32, 's:memvwr_cursor_blob_idx:')            . s:memvwr_cursor_blob_idx
-         \ , printf("%-*s", 32, 's:memvwr_cursor_match_col:')           . s:memvwr_cursor_match_col
-         \ , printf("%-*s", 32, 's:memvwr_cursor_match_len:')           . s:memvwr_cursor_match_len
-         \ , printf("%-*s", 32, 's:memvwr_last_valid_cursor_blob_idx:') . s:memvwr_last_valid_cursor_blob_idx
-         \ , printf("%-*s", 32, 's:memvwr_byte_jump:')                  . s:memvwr_byte_jump
-         \ , printf("%-*s", 32, 's:memvwr_is_little_endian:')           . s:memvwr_is_little_endian
-         \ , printf("%-*s", 32, 's:memvwr_info_win_name:')              . s:memvwr_info_win_name
-         \ , printf("%-*s", 32, 's:memvwr_info_win_bufnr:')             . s:memvwr_info_win_bufnr
-         \ , printf("%-*s", 32, 's:memvwr_info_win_winid:')             . s:memvwr_info_win_winid
-         \ , printf("%-*s", 32, 's:memvwr_popup_info_name:')            . s:memvwr_popup_info_name
-         \ , printf("%-*s", 32, 's:memvwr_popup_info_bufnr:')           . s:memvwr_popup_info_bufnr
-         \ , printf("%-*s", 32, 's:memvwr_popup_info_winid:')           . s:memvwr_popup_info_winid
-         \ , printf("%-*s", 32, 's:memvwr_popup_inspector_name:')       . s:memvwr_popup_inspector_name
-         \ , printf("%-*s", 32, 's:memvwr_popup_inspector_bufnr:')      . s:memvwr_popup_inspector_bufnr
-         \ , printf("%-*s", 32, 's:memvwr_popup_inspector_winid:')      . s:memvwr_popup_inspector_winid
-         \ , printf("%-*s", 32, 's:f32_sign:')                          . s:f32_sign
-         \ , printf("%-*s", 32, 's:f32_exponent:')                      . s:f32_exponent
-         \ , printf("%-*s", 32, 's:f32_mantissa:')                      . s:f32_mantissa
-         \ , printf("%-*s", 32, 's:f32_type:')                          . s:f32_type
-         \ , printf("%-*s", 32, 's:f64_sign:')                          . s:f64_sign
-         \ , printf("%-*s", 32, 's:f64_exponent:')                      . s:f64_exponent
-         \ , printf("%-*s", 32, 's:f64_mantissa:')                      . s:f64_mantissa
-         \ , printf("%-*s", 32, 's:f64_type:')                          . s:f64_type
-         \ , printf("%-*s", 32, 's:memvwr_edited_byte_info:')           . string(s:memvwr_edited_byte_info)
-         \ , printf("%-*s", 32, 's:memvwr_edited_byte_prev_val:')       . s:memvwr_edited_byte_prev_val
-         \ , printf("%-*s", 32, 's:memvwr_edit_mode_info:')             . string(s:memvwr_edit_mode_info)
-         \ , printf("%-*s", 32, 's:memvwr_edit_mode_prev_bufline:')     . s:memvwr_edit_mode_prev_bufline
+         \   printf("%-*s", 36, 's:memvwr_name:')                       . s:memvwr_name
+         \ , printf("%-*s", 36, 's:memvwr_bufnr:')                      . s:memvwr_bufnr
+         \ , printf("%-*s", 36, 's:memvwr_winid:')                      . s:memvwr_winid
+         \ , printf("%-*s", 36, 's:memvwr_blob:')                       . string(s:memvwr_blob)
+         \ , printf("%-*s", 36, 's:memvwr_blob_len:')                   . s:memvwr_blob_len
+         \ , printf("%-*s", 36, 's:memvwr_start_addr:')                 . s:memvwr_start_addr
+         \ , printf("%-*s", 36, 's:memvwr_bytes_per_row:')              . s:memvwr_bytes_per_row
+         \ , printf("%-*s", 36, 's:memvwr_fmt:')                        . s:memvwr_fmt
+         \ , printf("%-*s", 36, 's:memvwr_fmt_base:')                   . s:memvwr_fmt_base
+         \ , printf("%-*s", 36, 's:memvwr_fmt_width:')                  . s:memvwr_fmt_width
+         \ , printf("%-*s", 36, 's:memvwr_addr_style:')                 . s:memvwr_addr_style
+         \ , printf("%-*s", 36, 's:memvwr_header_str:')                 . s:memvwr_header_str
+         \ , printf("%-*s", 36, 's:memvwr_addr_label_cache:')           . s:memvwr_addr_label_cache
+         \ , printf("%-*s", 36, 's:memvwr_column_bytes:')               . s:memvwr_column_bytes
+         \ , printf("%-*s", 36, 's:memvwr_column_ascii:')               . s:memvwr_column_ascii
+         \ , printf("%-*s", 36, 's:memvwr_format_str_addr:')            . s:memvwr_format_str_addr
+         \ , printf("%-*s", 36, 's:memvwr_format_str_bytes:')           . s:memvwr_format_str_bytes
+         \ , printf("%-*s", 36, 's:memvwr_cursor_line:')                . s:memvwr_cursor_line
+         \ , printf("%-*s", 36, 's:memvwr_cursor_col:')                 . s:memvwr_cursor_col
+         \ , printf("%-*s", 36, 's:memvwr_cursor_is_valid:')            . s:memvwr_cursor_is_valid
+         \ , printf("%-*s", 36, 's:memvwr_cursor_blob_idx:')            . s:memvwr_cursor_blob_idx
+         \ , printf("%-*s", 36, 's:memvwr_cursor_match_col:')           . s:memvwr_cursor_match_col
+         \ , printf("%-*s", 36, 's:memvwr_cursor_match_len:')           . s:memvwr_cursor_match_len
+         \ , printf("%-*s", 36, 's:memvwr_last_valid_cursor_blob_idx:') . s:memvwr_last_valid_cursor_blob_idx
+         \ , printf("%-*s", 36, 's:memvwr_byte_jump:')                  . s:memvwr_byte_jump
+         \ , printf("%-*s", 36, 's:memvwr_is_little_endian:')           . s:memvwr_is_little_endian
+         \ , printf("%-*s", 36, 's:memvwr_inspector_timer:')            . s:memvwr_inspector_timer
+         \ , printf("%-*s", 36, 's:memvwr_info_win_name:')              . s:memvwr_info_win_name
+         \ , printf("%-*s", 36, 's:memvwr_info_win_bufnr:')             . s:memvwr_info_win_bufnr
+         \ , printf("%-*s", 36, 's:memvwr_info_win_winid:')             . s:memvwr_info_win_winid
+         \ , printf("%-*s", 36, 's:memvwr_popup_info_name:')            . s:memvwr_popup_info_name
+         \ , printf("%-*s", 36, 's:memvwr_popup_info_bufnr:')           . s:memvwr_popup_info_bufnr
+         \ , printf("%-*s", 36, 's:memvwr_popup_info_winid:')           . s:memvwr_popup_info_winid
+         \ , printf("%-*s", 36, 's:memvwr_popup_inspector_name:')       . s:memvwr_popup_inspector_name
+         \ , printf("%-*s", 36, 's:memvwr_popup_inspector_bufnr:')      . s:memvwr_popup_inspector_bufnr
+         \ , printf("%-*s", 36, 's:memvwr_popup_inspector_winid:')      . s:memvwr_popup_inspector_winid
+         \ , printf("%-*s", 36, 's:f32_sign:')                          . s:f32_sign
+         \ , printf("%-*s", 36, 's:f32_exponent:')                      . s:f32_exponent
+         \ , printf("%-*s", 36, 's:f32_mantissa:')                      . s:f32_mantissa
+         \ , printf("%-*s", 36, 's:f32_type:')                          . s:f32_type
+         \ , printf("%-*s", 36, 's:f64_sign:')                          . s:f64_sign
+         \ , printf("%-*s", 36, 's:f64_exponent:')                      . s:f64_exponent
+         \ , printf("%-*s", 36, 's:f64_mantissa:')                      . s:f64_mantissa
+         \ , printf("%-*s", 36, 's:f64_type:')                          . s:f64_type
+         \ , printf("%-*s", 36, 's:memvwr_edited_byte_info:')           . string(s:memvwr_edited_byte_info)
+         \ , printf("%-*s", 36, 's:memvwr_edited_byte_prev_val:')       . s:memvwr_edited_byte_prev_val
+         \ , printf("%-*s", 36, 's:memvwr_edit_mode_info:')             . string(s:memvwr_edit_mode_info)
+         \ , printf("%-*s", 36, 's:memvwr_edit_mode_prev_bufline:')     . s:memvwr_edit_mode_prev_bufline
          \ ])
 
   return l:lines
@@ -1324,7 +1346,7 @@ command! -nargs=* Mem call s:MemvwrOpen() | call s:Mem(<f-args>)
 let s:memvwr_test_blob = 0z00000000.80000000.3F800000.BF800000.7F800000.FF800000.7FC00000.00000001.40490FDB.00000000.00000000.80000000.00000000.3FF00000.00000000.BFF00000.00000000.7FF00000.00000000.FFF00000.00000000.7FF80000.00000000.400921FB.54442D18.40000000.00000000.0000007F.FFFFFFFF.FFFFFFFF
 let s:memvwr_test_blob_len = len(s:memvwr_test_blob)
 
-command! MemvwrTest call s:MemvwrOpen() | call MemvwrFromBlob(s:memvwr_test_blob, 0, 4, 'x', 3) | call s:MemvwrInfoWinOpen()
+command!          MemvwrTest       call s:MemvwrOpen() | call MemvwrFromBlob(s:memvwr_test_blob, 0, 4, 'x', 3) | call s:MemvwrInfoWinOpen()
 
 " Test blob (Big-Endian 32-bit float):
 " -----------------------------------------------------------------------
@@ -1399,19 +1421,21 @@ function! s:MemvwrEditByteModeLeave()
   let l:new_val = MemvwrStr2Nr(l:byte_str, s:memvwr_fmt_base)
 
   let l:result = MemvwrEditByte(s:memvwr_edit_mode_info[0], l:new_val)
-  if l:result != 0
+  if l:result != 0 && l:result != 3
     " Rewrite the line to it's original form
     call setbufline(s:memvwr_bufnr, s:memvwr_edit_mode_info[1], s:memvwr_edit_mode_prev_bufline)
     echohl WarningMsg | echo 'Error ' . l:result . ' while trying to edit byte at idx=' . s:memvwr_edit_mode_info[0] | echohl None
   endif
 
   let &showmode = s:save_showmode
-  if l:result == 0 | echo '' | endif
+  if l:result == 0 || l:result == 3 | echo '' | endif
   silent! autocmd! MemvwrEditingMode
   silent! iunmap <buffer> <CR>
   silent! iunmap <buffer> <Del>
   silent! execute 'stopinsert'
-  call s:MemvwrUIUpdate()
+  if l:result != 0
+    call s:MemvwrUIUpdate()
+  endif
 endfunction
 
 " NOTE: see `:help InsertCharPre`
@@ -1449,7 +1473,9 @@ function! s:MemvwrCheckByteEdit(byte_info, prev_val, new_val)
     let l:result = 2
 
   elseif a:new_val == a:prev_val
-    echomsg '[s:MemvwrCheckByteEdit] New value and previous value are the same (' . a:new_val . ').'
+    if s:debug != 0
+      echomsg '[s:MemvwrCheckByteEdit] New value and previous value are the same (' . a:new_val . ').'
+    endif
     let l:result = 3
   endif
 
@@ -1689,6 +1715,8 @@ function! MemvwrGetInfo(key='all')
       let l:result = s:memvwr_byte_jump
     elseif a:key == 'is_little_endian'
       let l:result = s:memvwr_is_little_endian
+    elseif a:key == 'inspector_timer'
+      let l:result = s:memvwr_inspector_timer
     elseif a:key == 'info_win_name'
       let l:result = s:memvwr_info_win_name
     elseif a:key == 'info_win_bufnr'
@@ -1764,6 +1792,7 @@ function! MemvwrGetInfo(key='all')
           \ , 'last_valid_cursor_blob_idx': s:memvwr_last_valid_cursor_blob_idx
           \ , 'byte_jump': s:memvwr_byte_jump
           \ , 'is_little_endian': s:memvwr_is_little_endian
+          \ , 'inspector_timer': s:memvwr_inspector_timer
           \ , 'info_win_name': s:memvwr_info_win_name
           \ , 'info_win_bufnr': s:memvwr_info_win_bufnr
           \ , 'info_win_winid': s:memvwr_info_win_winid
@@ -1799,7 +1828,9 @@ endfunction
 " NOTE: the input idx can have a '+' or '-' prefix for Relative mode, and '|' prefix for Row Byte mode.
 function! MemvwrGetByteInfo(idx)
   let l:result = []
-  let l:blob_idx = s:MemvwrResolveAbsBlobIdx(a:idx)
+  let l:blob_idx = (type(a:idx) == v:t_number)
+                 \ ? a:idx
+                 \ : s:MemvwrResolveAbsBlobIdx(a:idx)
 
   if l:blob_idx >= 0 && l:blob_idx < s:memvwr_blob_len
     let l:line = l:blob_idx / s:memvwr_bytes_per_row + 1
@@ -1814,14 +1845,16 @@ function! MemvwrGetByteInfo(idx)
 endfunction
 
 function! MemvwrSetCursorToByte(idx)
-  let l:target_winid = s:MemvwrTargetWinid()
-  if l:target_winid <= 0 || !win_gotoid(l:target_winid) | return | endif
+  if bufnr('%') != s:memvwr_bufnr
+    let l:target_winid = s:MemvwrTargetWinid()
+    if l:target_winid <= 0 || !win_gotoid(l:target_winid) | return | endif
+  endif
 
   let l:byte_info = MemvwrGetByteInfo(a:idx)
   if !empty(l:byte_info)
     call cursor(l:byte_info[1], l:byte_info[2])
   else
-    echomsg '[MemvwrSetCursorToByte] Empty list returned from MemevwrGetByteInfo(' . a:idx . ')'
+    echomsg '[MemvwrSetCursorToByte] Empty list returned from MemvwrGetByteInfo(' . a:idx . ')'
   endif
 endfunction
 
@@ -1980,12 +2013,12 @@ command! MemvwrSwapEndianness     let s:memvwr_is_little_endian = (s:memvwr_is_l
 augroup MemvwrAUG
   autocmd!
   autocmd FileType memvwr autocmd CursorMoved <buffer> call s:MemvwrUIUpdate()
-  autocmd FileType memvwr nnoremap   <silent> <buffer> % :call <SID>MemvwrSetCursorToMatch()<CR>
-  autocmd FileType memvwr nnoremap   <silent> <buffer> I :MemvwrPopinfo<CR>
-  autocmd FileType memvwr nnoremap   <silent> <buffer> i :MemvwrPopinspectorToggle<CR>
-  autocmd FileType memvwr nnoremap   <silent> <buffer> J :call <SID>MemvwrByteJumpToggle()<CR>
-  autocmd FileType memvwr nnoremap   <silent> <buffer> K :MemvwrDI<CR>
-  autocmd FileType memvwr nnoremap   <silent> <buffer> r :call <SID>MemvwrEditByteModeEnter()<CR>
-  autocmd FileType memvwr nnoremap   <silent> <buffer> S :MemvwrSwapEndianness<CR>
-  autocmd FileType memvwr nnoremap   <silent> <buffer> u :MemvwrToggleLastEdit<CR>
+  autocmd FileType memvwr nnoremap   <silent> <buffer> % <Cmd>call <SID>MemvwrSetCursorToMatch()<CR>
+  autocmd FileType memvwr nnoremap   <silent> <buffer> I <Cmd>MemvwrPopinfo<CR>
+  autocmd FileType memvwr nnoremap   <silent> <buffer> i <Cmd>MemvwrPopinspectorToggle<CR>
+  autocmd FileType memvwr nnoremap   <silent> <buffer> J <Cmd>call <SID>MemvwrByteJumpToggle()<CR>
+  autocmd FileType memvwr nnoremap   <silent> <buffer> K <Cmd>MemvwrDI<CR>
+  autocmd FileType memvwr nnoremap   <silent> <buffer> r <Cmd>call <SID>MemvwrEditByteModeEnter()<CR>
+  autocmd FileType memvwr nnoremap   <silent> <buffer> S <Cmd>MemvwrSwapEndianness<CR>
+  autocmd FileType memvwr nnoremap   <silent> <buffer> u <Cmd>MemvwrToggleLastEdit<CR>
 augroup END

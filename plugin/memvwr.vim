@@ -56,7 +56,7 @@ let g:loaded_memvwr = 1
 " [ ] be aware of the bits used by Vim's Number type (see `:help v:numbersize` and `:help Number`)
 "  ^- NOTE: Without checking this, the inspector is half broken on systems where Number is a
 "           32-bit signed int (the current inspector is assuming 64-bit).
-" [ ] look into making window positions more flexible (look into how winid is being handled).
+" [o] look into making window positions more flexible (look into how winid is being handled).
 " [ ] offset option for alignment, like the padding at the end of a view.
 " [ ] pull a blob in chunks of N bytes instead of trying to format a huge view into the buffer.
 " [ ] track view source/owner (file, raw blob, termdebug, etc.) to keep edit callbacks from miss-firing.
@@ -150,35 +150,113 @@ let s:VALID_CHARS = {
       \ }
 
 
-" Create and setup buffer/window variables, or goto Memvwr window
-function! s:MemvwrOpen(mod='rightbelow')
-  if !win_gotoid(s:memvwr_winid)
-    execute a:mod . ' new'
-    let s:memvwr_winid = win_getid()
+"==================================================
+" Creation and Setup (buffer / window)
+"==================================================
+" Return an existing window displaying (MEMVWR), preferring the current tab (zero if none exists)
+function! s:MemvwrTargetWinid()
+  if s:memvwr_bufnr <= 0 | return 0 | endif
+  if bufnr('%') == s:memvwr_bufnr | return win_getid() | endif
 
-    setlocal filetype=memvwr
-    setlocal syntax=memvwr
-    setlocal nowrap
-    setlocal number
-    setlocal norelativenumber
-    setlocal noswapfile
-    setlocal buftype=nofile
-    setlocal signcolumn=no
-    setlocal modifiable
-    if has('nvim')
-      setlocal winbar=%!MemvwrHeaderSlice()
-    else
-      setlocal statusline=%!MemvwrHeaderSlice()
-    endif
-
-    if s:memvwr_bufnr > 0 && bufexists(s:memvwr_bufnr)
-      execute 'buffer ' . s:memvwr_bufnr
-    else
-      execute 'silent file ' . s:memvwr_name
-      let s:memvwr_bufnr = bufnr(s:memvwr_name)
-      echomsg '[s:MemvwrOpen] New buffer [' . s:memvwr_bufnr . '] assigned to ' . s:memvwr_name
-    endif
+  let l:winnr = win_id2win(s:memvwr_winid)
+  if s:memvwr_winid > 0 && l:winnr > 0 && winbufnr(l:winnr) == s:memvwr_bufnr
+    return s:memvwr_winid
   endif
+  let l:winids = win_findbuf(s:memvwr_bufnr)
+  for l:wid in l:winids
+    if win_id2win(l:wid) > 0 | return l:wid | endif
+  endfor
+  return empty(l:winids) ? 0 : l:winids[0]
+endfunction
+
+" Buffer-local setup: run once when the (MEMVWR) buffer is created
+function! s:MemvwrSetupBuf()
+  setlocal filetype=memvwr
+  setlocal syntax=memvwr
+  setlocal noswapfile
+  setlocal buftype=nofile
+  setlocal bufhidden=hide
+  setlocal modifiable
+
+  augroup MemvwrWinAUG
+    autocmd! * <buffer>
+    autocmd BufWinEnter <buffer> call s:MemvwrSetupWin()
+    autocmd BufWinLeave <buffer> call s:MemvwrRestoreWin()
+    autocmd WinEnter    <buffer> call s:MemvwrUIUpdate()
+  augroup END
+endfunction
+
+" Window-local setup: snapshot original options once per window, then apply Memvwr ones
+function! s:MemvwrSetupWin()
+  if s:memvwr_bufnr <= 0 || bufnr('%') != s:memvwr_bufnr | return | endif
+
+  if !exists('w:memvwr_saved_opts')
+    let w:memvwr_saved_opts = {
+          \   'wrap':           &l:wrap
+          \ , 'number':         &l:number
+          \ , 'relativenumber': &l:relativenumber
+          \ , 'signcolumn':     &l:signcolumn
+          \ , 'header_opt':     has('nvim') ? &l:winbar : &l:statusline
+          \ }
+  endif
+
+  let &l:wrap           = 0
+  let &l:number         = 1
+  let &l:relativenumber = 0
+  let &l:signcolumn     = 'no'
+  if has('nvim')
+    let &l:winbar = '%!MemvwrHeaderSlice()'
+  else
+    let &l:statusline = '%!MemvwrHeaderSlice()'
+  endif
+
+  call s:MemvwrUIUpdate()
+endfunction
+
+" Restore original window-local options when (MEMVWR) leaves a window
+function! s:MemvwrRestoreWin()
+  " Guard against :only or closing a non-current window
+  if bufnr('%') != str2nr(expand('<abuf>')) | return | endif
+  if !exists('w:memvwr_saved_opts') | return | endif
+
+  let &l:wrap           = w:memvwr_saved_opts.wrap
+  let &l:number         = w:memvwr_saved_opts.number
+  let &l:relativenumber = w:memvwr_saved_opts.relativenumber
+  let &l:signcolumn     = w:memvwr_saved_opts.signcolumn
+  if has('nvim')
+    let &l:winbar = w:memvwr_saved_opts.header_opt
+  else
+    let &l:statusline = w:memvwr_saved_opts.header_opt
+  endif
+
+  unlet! w:memvwr_saved_opts
+endfunction
+
+" Create and setup buffer/window variables, or goto an existing Memvwr window
+function! s:MemvwrOpen(mod='rightbelow')
+  if s:memvwr_bufnr > 0 && bufexists(s:memvwr_bufnr)
+    let l:target = s:MemvwrTargetWinid()
+    if l:target > 0
+      if l:target != win_getid()
+        call win_gotoid(l:target)
+      endif
+      let s:memvwr_winid = l:target
+      return
+    endif
+
+    " Buffer exists but is hidden: reopen directly without leaking a [No Name] buffer
+    execute a:mod . ' split | buffer ' . s:memvwr_bufnr
+    let s:memvwr_winid = win_getid()
+    return
+  endif
+
+  execute a:mod . ' new'
+  execute 'silent file ' . fnameescape(s:memvwr_name)
+  let s:memvwr_bufnr = bufnr('%')
+  let s:memvwr_winid = win_getid()
+  call s:MemvwrSetupBuf()
+  call s:MemvwrSetupWin()
+  echomsg '[s:MemvwrOpen] New buffer [' . s:memvwr_bufnr . '] assigned to ' . s:memvwr_name
 endfunction
 
 " Format field column headers. Example of 16 bytes per row in 'hex' format, style 0:
@@ -204,14 +282,21 @@ endfunction
 " Evaluate padding required for line numbers, folds, etc., and slice viewport
 " horizontal scroll offset.
 function! MemvwrHeaderSlice()
-  if win_id2win(s:memvwr_winid) <= 0 | return '' | endif
-  let l:wininfo = getwininfo(s:memvwr_winid)
-  let l:leftcol = l:wininfo[0].leftcol
-  let l:textoff = l:wininfo[0].textoff
-  let l:padding = repeat(' ', l:textoff)
-  let l:header_slice_normal = l:padding . s:memvwr_header_str[l:leftcol:]
+  let l:winid = g:statusline_winid
+  if l:winid <= 0 | return '' | endif
+
+  let l:wininfo = getwininfo(l:winid)
+  if empty(l:wininfo) | return '' | endif
+
+  let l:info = l:wininfo[0]
+  if l:info.bufnr != s:memvwr_bufnr | return '' | endif
+
+  let l:padding = repeat(' ', l:info.textoff)
+  " Assumes s:memvwr_header_str is pure ASCII (byte index == display column).
+  let l:sliced = s:memvwr_header_str[l:info.leftcol:]
+  let l:header = l:padding . l:sliced
   " Append `%<` to truncate the line at the end if too long
-  return l:header_slice_normal . '%<'
+  return l:header . '%<'
 endfunction
 
 " Construct format and header strings, and update the start columns for the
@@ -297,7 +382,8 @@ endfunction
 " UI & Dynamic state
 "============================================================
 function! s:MemvwrUIUpdate()
-  if win_getid() == s:memvwr_winid
+  if s:memvwr_bufnr > 0 && bufnr('%') == s:memvwr_bufnr
+    let s:memvwr_winid = win_getid()
     call s:MemvwrUpdateCursorState()
     call s:MemvwrCursorMatchByteAndASCII()
     call s:MemvwrWinInfoUpdate()
@@ -365,7 +451,7 @@ function! s:MemvwrCursorMatchByteAndASCII()
 endfunction
 
 function! s:MemvwrSetCursorToMatch()
-  if win_getid() == s:memvwr_winid && s:memvwr_cursor_is_valid
+  if s:memvwr_bufnr > 0 && bufnr('%') == s:memvwr_bufnr && s:memvwr_cursor_is_valid
     call cursor(s:memvwr_cursor_line, s:memvwr_cursor_match_col)
   endif
 endfunction
@@ -469,18 +555,27 @@ function! s:MemvwrWinInfoUpdate()
         endif
       endif
 
+      let l:uint8_val  = s:InspectUint8(s:memvwr_cursor_blob_idx)
+      let l:int8_val   = s:InspectInt8(s:memvwr_cursor_blob_idx)
+      let l:uint16_val = s:InspectUint16(s:memvwr_cursor_blob_idx, s:memvwr_is_little_endian)
+      let l:int16_val  = s:InspectInt16(s:memvwr_cursor_blob_idx, s:memvwr_is_little_endian)
+      let l:uint32_val = s:InspectUint32(s:memvwr_cursor_blob_idx, s:memvwr_is_little_endian)
+      let l:int32_val  = s:InspectInt32(s:memvwr_cursor_blob_idx, s:memvwr_is_little_endian)
+      let l:uint64_val = s:InspectUint64(s:memvwr_cursor_blob_idx, s:memvwr_is_little_endian)
+      let l:int64_val  = s:InspectInt64(s:memvwr_cursor_blob_idx, s:memvwr_is_little_endian)
+
       call extend(l:lines, [
              \   printf("=> Byte @ 0x%x (idx: %d)", s:memvwr_start_addr + s:memvwr_cursor_blob_idx, s:memvwr_cursor_blob_idx)
              \ , printf("   |  hex: %2X | oct: %3o | dec: %3d | bin: %08b | ascii: %3s", l:byte, l:byte, l:byte, l:byte, l:ascii_char)
              \ ,        '  # ' . s:memvwr_endianness_label[s:memvwr_is_little_endian] . ' [S: swap endianness]'
-             \ , printf("  uint8:  %u", s:InspectUint8(s:memvwr_cursor_blob_idx))
-             \ , printf("  int8:   %d", s:InspectInt8(s:memvwr_cursor_blob_idx))
-             \ , printf("  uint16: %u", s:InspectUint16(s:memvwr_cursor_blob_idx, s:memvwr_is_little_endian))
-             \ , printf("  int16:  %d", s:InspectInt16(s:memvwr_cursor_blob_idx, s:memvwr_is_little_endian))
-             \ , printf("  uint32: %u", s:InspectUint32(s:memvwr_cursor_blob_idx, s:memvwr_is_little_endian))
-             \ , printf("  int32:  %d", s:InspectInt32(s:memvwr_cursor_blob_idx, s:memvwr_is_little_endian))
-             \ , printf("  uint64: %u", s:InspectUint64(s:memvwr_cursor_blob_idx, s:memvwr_is_little_endian))
-             \ , printf("  int64:  %d", s:InspectInt64(s:memvwr_cursor_blob_idx, s:memvwr_is_little_endian))
+             \ , printf("  uint8:  %u", l:uint8_val)
+             \ , printf("  int8:   %d", l:int8_val)
+             \ , printf("  uint16: %-20u (0x%04X)", l:uint16_val, l:uint16_val)
+             \ , printf("  int16:  %d", l:int16_val)
+             \ , printf("  uint32: %-20u (0x%08X)", l:uint32_val, l:uint32_val)
+             \ , printf("  int32:  %d", l:int32_val)
+             \ , printf("  uint64: %-20u (0x%016X)", l:uint64_val, l:uint64_val)
+             \ , printf("  int64:  %d", l:int64_val)
              \ , printf("  f32:    %s", l:float32_str)
              \ , printf("  |  sign:     %s", s:f32_sign)
              \ , printf("  |  exponent: %08b (0x%02X)", s:f32_exponent, s:f32_exponent)
@@ -720,7 +815,7 @@ function! s:MemvwrPopupInspectorToggle()
 endfunction
 
 function! s:MemvwrPopupInspectorUpdate()
-  if s:memvwr_popup_inspector_bufnr > 0 && win_getid() == s:memvwr_winid
+  if s:memvwr_popup_inspector_bufnr > 0 && s:memvwr_bufnr > 0 && bufnr('%') == s:memvwr_bufnr
     let l:win_height = 12
 
     if s:memvwr_cursor_is_valid
@@ -1653,7 +1748,8 @@ function! MemvwrGetByteInfo(idx)
 endfunction
 
 function! MemvwrSetCursorToByte(idx)
-  if !win_gotoid(s:memvwr_winid) | return | endif
+  let l:target_winid = s:MemvwrTargetWinid()
+  if l:target_winid <= 0 || !win_gotoid(l:target_winid) | return | endif
 
   let l:byte_info = MemvwrGetByteInfo(a:idx)
   if !empty(l:byte_info)
@@ -1667,7 +1763,7 @@ endfunction
 function! MemvwrRestoreLastValidCursor(goto_winid=0)
   call MemvwrSetCursorToByte(s:memvwr_last_valid_cursor_blob_idx)
   call s:MemvwrUIUpdate()
-  if a:goto_winid != s:memvwr_winid && a:goto_winid != 0
+  if a:goto_winid != 0 && a:goto_winid != win_getid()
     call win_gotoid(a:goto_winid)
   endif
 endfunction

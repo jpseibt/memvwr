@@ -130,6 +130,19 @@ let s:memvwr_popup_inspector_name  = '(MEMVWR -INSPECTOR-)'
 let s:memvwr_popup_inspector_bufnr = -1
 let s:memvwr_popup_inspector_winid = 0
 
+" Decoded caches
+let s:dec_avail = 0
+let s:dec_u8    = 0
+let s:dec_i8    = 0
+let s:dec_u16   = 0
+let s:dec_i16   = 0
+let s:dec_u32   = 0
+let s:dec_i32   = 0
+let s:dec_u64   = 0
+let s:dec_i64   = 0
+let s:dec_f32   = 0.0
+let s:dec_f64   = 0.0
+
 let s:f32_sign     = 0
 let s:f32_exponent = 0
 let s:f32_mantissa = 0
@@ -138,6 +151,8 @@ let s:f64_sign     = 0
 let s:f64_exponent = 0
 let s:f64_mantissa = 0
 let s:f64_type     = '_' " [Normal, Infinity, NaN, Zero, Subnormal]
+
+let s:ptr_str      = 'N/A'
 
 "------------------------------
 " Editing the blob
@@ -409,10 +424,32 @@ function! s:MemvwrUIUpdate()
   endif
 endfunction
 
-function! s:MemvwrInspectorFlush(timer_id)
-  let s:memvwr_inspector_timer = 0
-  call s:MemvwrInfoWinUpdate()
-  call s:MemvwrPopupInspectorUpdate()
+function! s:MemvwrInspectorFlush(timer_id=-1)
+  if s:memvwr_inspector_timer != 0
+    if a:timer_id == -1
+      call timer_stop(s:memvwr_inspector_timer)
+    endif
+    let s:memvwr_inspector_timer = 0
+  endif
+
+  let l:update_info  = s:memvwr_info_win_bufnr > 0
+                  \ && bufexists(s:memvwr_info_win_bufnr)
+                  \ && !empty(win_findbuf(s:memvwr_info_win_bufnr))
+  let l:update_popup = s:memvwr_popup_inspector_bufnr > 0
+                  \ && s:memvwr_bufnr > 0
+                  \ && bufnr('%') == s:memvwr_bufnr
+
+  if l:update_info || l:update_popup
+    let l:idx = s:memvwr_cursor_is_valid ? s:memvwr_cursor_blob_idx : -1
+    call s:MemvwrUpdateDecoded(l:idx, s:memvwr_is_little_endian)
+  endif
+
+  if l:update_info
+    call s:MemvwrInfoWinUpdate()
+  endif
+  if l:update_popup
+    call s:MemvwrPopupInspectorUpdate()
+  endif
 endfunction
 
 " Invalid cursor positions: - the last line in the buffer
@@ -547,7 +584,7 @@ function! s:MemvwrInfoWinSetupWin()
   let &l:signcolumn     = 'no'
   let s:memvwr_info_win_winid = win_getid()
 
-  call s:MemvwrInfoWinUpdate()
+  call s:MemvwrInspectorFlush()
 endfunction
 
 " Restore original window-local options when (MEMVWR -INFO WINDOW-) leaves a window
@@ -602,110 +639,94 @@ function! s:MemvwrInfoWinOpen()
 endfunction
 
 function! s:MemvwrInfoWinUpdate()
-  if s:memvwr_info_win_bufnr > 0 && bufexists(s:memvwr_info_win_bufnr) && !empty(win_findbuf(s:memvwr_info_win_bufnr))
-    let l:lines = []
+  let l:lines = []
 
-    if s:memvwr_cursor_is_valid
-      let l:byte = s:memvwr_blob[s:memvwr_cursor_blob_idx]
-      let l:ascii_char = (l:byte >= 32 && l:byte <= 126) ? printf("'%c'", l:byte) : 'N/P'
+  if s:memvwr_cursor_is_valid
+    let l:byte = s:dec_u8
+    let l:ascii_char = (l:byte >= 32 && l:byte <= 126) ? printf("'%c'", l:byte) : 'N/P'
 
-      " 32-bit floating point number string parsing
-      let l:float32_str = printf("%f", s:InspectFloat32(s:memvwr_cursor_blob_idx, s:memvwr_is_little_endian))
-
+    if s:dec_avail >= 4
+      let l:float32_str = printf("%f", s:dec_f32)
       if s:f32_type != 'Normal'
         if s:f32_type == 'Subnormal' || s:f32_type == 'Zero'
           let l:float32_str .= ' (' . s:f32_type . ')'
         else
-          if s:f32_type == 'Infinity'
-            let l:float32_str = (s:f32_sign > 0) ? '-' : '+'
-          else
-            let l:float32_str = ''
-          endif
-          let l:float32_str .= s:f32_type
+          let l:float32_str = (s:f32_type == 'Infinity' ? (s:f32_sign > 0 ? '-' : '+') : '') . s:f32_type
         endif
       endif
+    else
+      let l:float32_str = 'N/A'
+    endif
 
-      " 64-bit floating point number string parsing
-      let l:float64_str = printf("%f", s:InspectFloat64(s:memvwr_cursor_blob_idx, s:memvwr_is_little_endian))
-
+    if s:dec_avail >= 8
+      let l:float64_str = printf("%f", s:dec_f64)
       if s:f64_type != 'Normal'
         if s:f64_type == 'Subnormal' || s:f64_type == 'Zero'
           let l:float64_str .= ' (' . s:f64_type . ')'
         else
-          if s:f64_type == 'Infinity'
-            let l:float64_str = (s:f64_sign > 0) ? '-' : '+'
-          else
-            let l:float64_str = ''
-          endif
-          let l:float64_str .= s:f64_type
+          let l:float64_str = (s:f64_type == 'Infinity' ? (s:f64_sign > 0 ? '-' : '+') : '') . s:f64_type
         endif
       endif
-
-      let l:uint8_val  = s:InspectUint8(s:memvwr_cursor_blob_idx)
-      let l:int8_val   = s:InspectInt8(s:memvwr_cursor_blob_idx)
-      let l:uint16_val = s:InspectUint16(s:memvwr_cursor_blob_idx, s:memvwr_is_little_endian)
-      let l:int16_val  = s:InspectInt16(s:memvwr_cursor_blob_idx, s:memvwr_is_little_endian)
-      let l:uint32_val = s:InspectUint32(s:memvwr_cursor_blob_idx, s:memvwr_is_little_endian)
-      let l:int32_val  = s:InspectInt32(s:memvwr_cursor_blob_idx, s:memvwr_is_little_endian)
-      let l:uint64_val = s:InspectUint64(s:memvwr_cursor_blob_idx, s:memvwr_is_little_endian)
-      let l:int64_val  = s:InspectInt64(s:memvwr_cursor_blob_idx, s:memvwr_is_little_endian)
-
-      call extend(l:lines, [
-             \   printf("=> Byte @ 0x%x (idx: %d)", s:memvwr_start_addr + s:memvwr_cursor_blob_idx, s:memvwr_cursor_blob_idx)
-             \ , printf("   |  hex: %2X | oct: %3o | dec: %3d | bin: %08b | ascii: %3s", l:byte, l:byte, l:byte, l:byte, l:ascii_char)
-             \ ,        '  # ' . s:memvwr_endianness_label[s:memvwr_is_little_endian] . ' [S: swap endianness]'
-             \ , printf("  uint8:  %u", l:uint8_val)
-             \ , printf("  int8:   %d", l:int8_val)
-             \ , printf("  uint16: %-20u (0x%04X)", l:uint16_val, l:uint16_val)
-             \ , printf("  int16:  %d", l:int16_val)
-             \ , printf("  uint32: %-20u (0x%08X)", l:uint32_val, l:uint32_val)
-             \ , printf("  int32:  %d", l:int32_val)
-             \ , printf("  uint64: %-20u (0x%016X)", l:uint64_val, l:uint64_val)
-             \ , printf("  int64:  %d", l:int64_val)
-             \ , printf("  f32:    %s", l:float32_str)
-             \ , printf("  |  sign:     %s", s:f32_sign)
-             \ , printf("  |  exponent: %08b (0x%02X)", s:f32_exponent, s:f32_exponent)
-             \ , printf("  |  mantissa: %023b (0x%06X)", s:f32_mantissa, s:f32_mantissa)
-             \ , printf("  |  type:     %s", s:f32_type)
-             \ , printf("  f64:    %s", l:float64_str)
-             \ , printf("  |  sign:     %s", s:f64_sign)
-             \ , printf("  |  exponent: %011b (0x%03X)", s:f64_exponent, s:f64_exponent)
-             \ , printf("  |  mantissa: %052b (0x%013X)", s:f64_mantissa, s:f64_mantissa)
-             \ , printf("  |  type:     %s", s:f64_type)
-             \ ])
+    else
+      let l:float64_str = 'N/A'
     endif
 
     call extend(l:lines, [
-           \          '=> Layout'
-           \ , printf("  TIMESTAMP:  %s", s:memvwr_timestamp)
-           \ , printf("  START:      %x", s:memvwr_start_addr)
-           \ , printf("  BYTES:      %d", s:memvwr_blob_len)
-           \ , printf("  BPR:        %d", s:memvwr_bytes_per_row)
-           \ , printf("  FMT:        %s", s:memvwr_fmt)
-           \ , printf("  ADDR_STYLE: %d", s:memvwr_addr_style)
-           \ ,        '=> Hotkeys'
-           \ ,        '  [%] jump to cursor match'
-           \ ,        '  [i] toggle inspector pop-up'
-           \ ,        '  [I] open info pop-up'
-           \ ,        '  [J] toggle byte jump mode'
-           \ ,        '  [K] open this window (info)'
-           \ ,        '  [r] edit byte mode'
-           \ ,        '  [S] swap endianness'
-           \ ,        '  [u] toggle last edited byte'
+           \                      printf("=> Byte @ 0x%x (idx: %d)", s:memvwr_start_addr + s:memvwr_cursor_blob_idx, s:memvwr_cursor_blob_idx)
+           \ ,                    printf("   |  hex: %2X | oct: %3o | dec: %3d | bin: %08b | ascii: %3s", l:byte, l:byte, l:byte, l:byte, l:ascii_char)
+           \ ,                           '  # ' . s:memvwr_endianness_label[s:memvwr_is_little_endian] . ' [S: swap endianness]'
+           \ ,                    printf("  ptr:    %s", s:ptr_str)
+           \ ,                    printf("  uint8:  %u", s:dec_u8)
+           \ ,                    printf("  int8:   %d", s:dec_i8)
+           \ , s:dec_avail >= 2 ? printf("  uint16: %-20u (0x%04X)", s:dec_u16, s:dec_u16)  : '  uint16: N/A'
+           \ , s:dec_avail >= 2 ? printf("  int16:  %d", s:dec_i16)                         : '  int16:  N/A'
+           \ , s:dec_avail >= 4 ? printf("  uint32: %-20u (0x%08X)", s:dec_u32, s:dec_u32)  : '  uint32: N/A'
+           \ , s:dec_avail >= 4 ? printf("  int32:  %d", s:dec_i32)                         : '  int32:  N/A'
+           \ , s:dec_avail >= 8 ? printf("  uint64: %-20u (0x%016X)", s:dec_u64, s:dec_u64) : '  uint64: N/A'
+           \ , s:dec_avail >= 8 ? printf("  int64:  %d", s:dec_i64)                         : '  int64:  N/A'
+           \ ,                    printf("  f32:    %s", l:float32_str)
+           \ , s:dec_avail >= 4 ? printf("  |  sign:     %s", s:f32_sign)                                  : '  |  sign:     N/A'
+           \ , s:dec_avail >= 4 ? printf("  |  exponent: %08b (0x%02X)", s:f32_exponent, s:f32_exponent)   : '  |  exponent: N/A'
+           \ , s:dec_avail >= 4 ? printf("  |  mantissa: %023b (0x%06X)", s:f32_mantissa, s:f32_mantissa)  : '  |  mantissa: N/A'
+           \ , s:dec_avail >= 4 ? printf("  |  type:     %s", s:f32_type)                                  : '  |  type:     N/A'
+           \ ,                    printf("  f64:    %s", l:float64_str)
+           \ , s:dec_avail >= 8 ? printf("  |  sign:     %s", s:f64_sign)                                  : '  |  sign:     N/A'
+           \ , s:dec_avail >= 8 ? printf("  |  exponent: %011b (0x%03X)", s:f64_exponent, s:f64_exponent)  : '  |  exponent: N/A'
+           \ , s:dec_avail >= 8 ? printf("  |  mantissa: %052b (0x%013X)", s:f64_mantissa, s:f64_mantissa) : '  |  mantissa: N/A'
+           \ , s:dec_avail >= 8 ? printf("  |  type:     %s", s:f64_type)                                  : '  |  type:     N/A'
            \ ])
+  endif
 
-    if s:debug != 0
-      call extend(l:lines, ['=> Debug State'])
-      call extend(l:lines, s:MemvwrStateStr())
-    endif
+  call extend(l:lines, [
+         \          '=> Layout'
+         \ , printf("  TIMESTAMP:  %s", s:memvwr_timestamp)
+         \ , printf("  START:      %x", s:memvwr_start_addr)
+         \ , printf("  BYTES:      %d", s:memvwr_blob_len)
+         \ , printf("  BPR:        %d", s:memvwr_bytes_per_row)
+         \ , printf("  FMT:        %s", s:memvwr_fmt)
+         \ , printf("  ADDR_STYLE: %d", s:memvwr_addr_style)
+         \ ,        '=> Hotkeys'
+         \ ,        '  [%] jump to cursor match'
+         \ ,        '  [i] toggle inspector pop-up'
+         \ ,        '  [I] open info pop-up'
+         \ ,        '  [J] toggle byte jump mode'
+         \ ,        '  [K] open this window (info)'
+         \ ,        '  [r] edit byte mode'
+         \ ,        '  [S] swap endianness'
+         \ ,        '  [u] toggle last edited byte'
+         \ ])
 
-    " Overwrite in place and trim trailing lines to preserve scroll views across splits
-    call setbufline(s:memvwr_info_win_bufnr, 1, l:lines)
-    let l:new_len = len(l:lines)
-    let l:buf_len = getbufinfo(s:memvwr_info_win_bufnr)[0].linecount
-    if l:buf_len > l:new_len
-      silent call deletebufline(s:memvwr_info_win_bufnr, l:new_len + 1, '$')
-    endif
+  if s:debug != 0
+    call extend(l:lines, ['=> Debug State'])
+    call extend(l:lines, s:MemvwrStateStr())
+  endif
+
+  " Overwrite in place and trim trailing lines to preserve scroll views across splits
+  call setbufline(s:memvwr_info_win_bufnr, 1, l:lines)
+  let l:new_len = len(l:lines)
+  let l:buf_len = getbufinfo(s:memvwr_info_win_bufnr)[0].linecount
+  if l:buf_len > l:new_len
+    silent call deletebufline(s:memvwr_info_win_bufnr, l:new_len + 1, '$')
   endif
 endfunction
 
@@ -867,7 +888,7 @@ function! s:MemvwrPopupInspectorToggle()
 
     if has('nvim')
       let l:win_width  = 31
-      let l:win_height = (s:memvwr_cursor_is_valid) ? 12 : 1
+      let l:win_height = (s:memvwr_cursor_is_valid) ? 13 : 1
       let l:options = #{
             \   relative: 'cursor'
             \ , row: 1
@@ -898,46 +919,42 @@ function! s:MemvwrPopupInspectorToggle()
     augroup END
 
     echomsg '[s:MemvwrPopupInspectorToggle] New buffer [' . s:memvwr_popup_inspector_bufnr . '] assigned to ' . s:memvwr_popup_inspector_name
-    call s:MemvwrPopupInspectorUpdate()
+    call s:MemvwrInspectorFlush()
   endif
 endfunction
 
 function! s:MemvwrPopupInspectorUpdate()
-  if s:memvwr_popup_inspector_bufnr > 0 && s:memvwr_bufnr > 0 && bufnr('%') == s:memvwr_bufnr
-    let l:win_height = 12
+  if s:memvwr_cursor_is_valid
+    let l:inspector_lines = [
+          \                      printf("=> 0x%x", s:memvwr_start_addr + s:memvwr_cursor_blob_idx)
+          \ ,                           '  # ' . s:memvwr_endianness_label[s:memvwr_is_little_endian] . ' [S: swap]'
+          \ ,                    printf("  ptr:    %s", s:ptr_str)
+          \ ,                    printf("  uint8:  %u", s:dec_u8)
+          \ ,                    printf("  int8:   %d", s:dec_i8)
+          \ , s:dec_avail >= 2 ? printf("  uint16: %u", s:dec_u16)   : '  uint16: N/A'
+          \ , s:dec_avail >= 2 ? printf("  int16:  %d", s:dec_i16)   : '  int16:  N/A'
+          \ , s:dec_avail >= 4 ? printf("  uint32: %u", s:dec_u32)   : '  uint32: N/A'
+          \ , s:dec_avail >= 4 ? printf("  int32:  %d", s:dec_i32)   : '  int32:  N/A'
+          \ , s:dec_avail >= 8 ? printf("  uint64: %u", s:dec_u64)   : '  uint64: N/A'
+          \ , s:dec_avail >= 8 ? printf("  int64:  %d", s:dec_i64)   : '  int64:  N/A'
+          \ , s:dec_avail >= 4 ? printf("  f32:    %+1g", s:dec_f32) : '  f32:    N/A'
+          \ , s:dec_avail >= 8 ? printf("  f64:    %+1g", s:dec_f64) : '  f64:    N/A'
+          \ ]
 
-    if s:memvwr_cursor_is_valid
-      let l:inspector_lines = []
-
-      call extend(l:inspector_lines, [
-             \   printf("=> 0x%x", s:memvwr_start_addr + s:memvwr_cursor_blob_idx)
-             \ ,        '  # ' . s:memvwr_endianness_label[s:memvwr_is_little_endian] . ' [S: swap]'
-             \ , printf("  uint8:  %u", s:InspectUint8(s:memvwr_cursor_blob_idx))
-             \ , printf("  int8:   %d", s:InspectInt8(s:memvwr_cursor_blob_idx))
-             \ , printf("  uint16: %u", s:InspectUint16(s:memvwr_cursor_blob_idx, s:memvwr_is_little_endian))
-             \ , printf("  int16:  %d", s:InspectInt16(s:memvwr_cursor_blob_idx, s:memvwr_is_little_endian))
-             \ , printf("  uint32: %u", s:InspectUint32(s:memvwr_cursor_blob_idx, s:memvwr_is_little_endian))
-             \ , printf("  int32:  %d", s:InspectInt32(s:memvwr_cursor_blob_idx, s:memvwr_is_little_endian))
-             \ , printf("  uint64: %u", s:InspectUint64(s:memvwr_cursor_blob_idx, s:memvwr_is_little_endian))
-             \ , printf("  int64:  %d", s:InspectInt64(s:memvwr_cursor_blob_idx, s:memvwr_is_little_endian))
-             \ , printf("  f32:    %+1g", s:InspectFloat32(s:memvwr_cursor_blob_idx, s:memvwr_is_little_endian))
-             \ , printf("  f64:    %+1g", s:InspectFloat64(s:memvwr_cursor_blob_idx, s:memvwr_is_little_endian))
-             \ ])
-
-    else
-      call deletebufline(s:memvwr_popup_inspector_bufnr, 1, '$')
-      let l:inspector_lines = ['=> NULL']
-      let l:win_height      = 1
-    endif
-
-    if has('nvim')
-      call nvim_win_set_config(s:memvwr_popup_inspector_winid, #{relative: 'cursor', row: 2, col: s:memvwr_fmt_width, height: l:win_height})
-    else
-      call popup_move(s:memvwr_popup_inspector_winid, #{line: 'cursor+2', col: 'cursor+'.s:memvwr_fmt_width})
-    endif
-
-    call setbufline(s:memvwr_popup_inspector_bufnr, 1, l:inspector_lines)
+    let l:win_height = 13
+  else
+    call deletebufline(s:memvwr_popup_inspector_bufnr, 1, '$')
+    let l:inspector_lines = ['=> NULL']
+    let l:win_height      = 1
   endif
+
+  if has('nvim')
+    call nvim_win_set_config(s:memvwr_popup_inspector_winid, #{relative: 'cursor', row: 2, col: s:memvwr_fmt_width, height: l:win_height})
+  else
+    call popup_move(s:memvwr_popup_inspector_winid, #{line: 'cursor+2', col: 'cursor+'.s:memvwr_fmt_width})
+  endif
+
+  call setbufline(s:memvwr_popup_inspector_bufnr, 1, l:inspector_lines)
 endfunction
 
 
@@ -990,120 +1007,81 @@ function! s:MemvwrResolveAbsBlobIdx(input)
   return l:result
 endfunction
 
-" NOTE: Inspect...() functions assume the idx argument will not be less than 0
-function! s:InspectUint8(idx)
-  if a:idx + 1 > s:memvwr_blob_len | return -1 | endif
-
-  return s:memvwr_blob[a:idx]
-endfunction
-
-function! s:InspectUint16(idx, little_endian)
-  if a:idx + 2 > s:memvwr_blob_len | return -1 | endif
-
-  let l:result = 0
-  let l:byte0  = s:memvwr_blob[a:idx]
-  let l:byte1  = s:memvwr_blob[a:idx + 1]
-
-  if a:little_endian
-    let l:result = l:byte0
-    let l:result = or(l:result, MemvwrShiftLeft(l:byte1, 8))
-  else
-    let l:result = MemvwrShiftLeft(l:byte0, 8)
-    let l:result = or(l:result, l:byte1)
-  endif
-
-  return l:result
-endfunction
-
-function! s:InspectUint32(idx, little_endian)
-  if a:idx + 4 > s:memvwr_blob_len | return -1 | endif
-
-  let l:result = 0
-  let l:byte0  = s:memvwr_blob[a:idx]
-  let l:byte1  = s:memvwr_blob[a:idx + 1]
-  let l:byte2  = s:memvwr_blob[a:idx + 2]
-  let l:byte3  = s:memvwr_blob[a:idx + 3]
-
-  if a:little_endian
-    let l:result = l:byte0
-    let l:result = or(l:result, MemvwrShiftLeft(l:byte1, 8))
-    let l:result = or(l:result, MemvwrShiftLeft(l:byte2, 16))
-    let l:result = or(l:result, MemvwrShiftLeft(l:byte3, 24))
-  else
-    let l:result = MemvwrShiftLeft(l:byte0, 24)
-    let l:result = or(l:result, MemvwrShiftLeft(l:byte1, 16))
-    let l:result = or(l:result, MemvwrShiftLeft(l:byte2, 8))
-    let l:result = or(l:result, l:byte3)
-  endif
-
-  return l:result
-endfunction
-
-function! s:InspectUint64(idx, little_endian)
-  if a:idx + 8 > s:memvwr_blob_len | return -1 | endif
-
-  " Separate into two 32-bit words
-  let l:word0 = s:InspectUint32(a:idx, a:little_endian)
-  let l:word1 = s:InspectUint32(a:idx + 4, a:little_endian)
-
-  let l:lsb = 0
-  let l:msb = 0
-  if a:little_endian
-    let l:lsb = l:word0
-    let l:msb = l:word1
-  else
-    let l:lsb = l:word1
-    let l:msb = l:word0
-  endif
-
-  return or(MemvwrShiftLeft(l:msb, 32), l:lsb)
-endfunction
-
 "------------------------------
 " NOTE: see Hacker's Delight:
 " -> Chapter 2-6 Sign Extension
 "    ... assuming Vim's Number type is 64-bit signed
+function! s:MemvwrUpdateDecoded(idx, little_endian)
+  let s:dec_avail    = 0
+  let s:dec_u8       = 0
+  let s:dec_i8       = 0
+  let s:dec_u16      = 0
+  let s:dec_i16      = 0
+  let s:dec_u32      = 0
+  let s:dec_i32      = 0
+  let s:dec_u64      = 0
+  let s:dec_i64      = 0
+  let s:dec_f32      = 0.0
+  let s:f32_sign     = 0
+  let s:f32_exponent = 0
+  let s:f32_mantissa = 0
+  let s:f32_type     = '_'
+  let s:dec_f64      = 0.0
+  let s:f64_sign     = 0
+  let s:f64_exponent = 0
+  let s:f64_mantissa = 0
+  let s:f64_type     = '_'
+  let s:ptr_str      = 'N/A'
 
-function! s:InspectInt8(idx)
-  let l:result = s:InspectUint8(a:idx)
-  if l:result == -1 | return -1 | endif
+  if a:idx < 0 || a:idx >= s:memvwr_blob_len | return | endif
+  let s:dec_avail = s:memvwr_blob_len - a:idx
 
-  return xor(l:result, 0x80) - 0x80
-endfunction
+  let l:b0 = s:memvwr_blob[a:idx]
+  let s:dec_u8 = l:b0
+  let s:dec_i8 = xor(l:b0, 0x80) - 0x80
 
-function! s:InspectInt16(idx, little_endian)
-  let l:result = s:InspectUint16(a:idx, a:little_endian)
-  if l:result == -1 | return -1 | endif
+  if s:dec_avail < 2 | return | endif
+  let l:b1 = s:memvwr_blob[a:idx + 1]
+  let s:dec_u16 = a:little_endian
+              \ ? or(l:b0, MemvwrShiftLeft(l:b1, 8))
+              \ : or(MemvwrShiftLeft(l:b0, 8), l:b1)
+  let s:dec_i16 = xor(s:dec_u16, 0x8000) - 0x8000
 
-  return xor(l:result, 0x8000) - 0x8000
-endfunction
+  if s:dec_avail < 4 | return | endif
+  let l:b2 = s:memvwr_blob[a:idx + 2]
+  let l:b3 = s:memvwr_blob[a:idx + 3]
+  let s:dec_u32 = a:little_endian
+              \ ? or(s:dec_u16, or(MemvwrShiftLeft(l:b2, 16), MemvwrShiftLeft(l:b3, 24)))
+              \ : or(MemvwrShiftLeft(s:dec_u16, 16), or(MemvwrShiftLeft(l:b2, 8), l:b3))
+  let s:dec_i32 = xor(s:dec_u32, 0x80000000) - 0x80000000
+  let s:dec_f32 = s:DecodeFloat32(s:dec_u32)
 
-function! s:InspectInt32(idx, little_endian)
-  let l:result = s:InspectUint32(a:idx, a:little_endian)
-  if l:result == -1 | return -1 | endif
-
-  return xor(l:result, 0x80000000) - 0x80000000
-endfunction
-
-function! s:InspectInt64(idx, little_endian)
-  let l:result = s:InspectUint64(a:idx, a:little_endian)
-  if l:result == -1 | return -1 | endif
-
-  return l:result
+  if s:dec_avail < 8 | return | endif
+  let l:b4 = s:memvwr_blob[a:idx + 4]
+  let l:b5 = s:memvwr_blob[a:idx + 5]
+  let l:b6 = s:memvwr_blob[a:idx + 6]
+  let l:b7 = s:memvwr_blob[a:idx + 7]
+  if a:little_endian
+    let l:hi = or(or(l:b4, MemvwrShiftLeft(l:b5, 8)), or(MemvwrShiftLeft(l:b6, 16), MemvwrShiftLeft(l:b7, 24)))
+    let s:dec_u64 = or(MemvwrShiftLeft(l:hi, 32), s:dec_u32)
+  else
+    let l:lo = or(or(MemvwrShiftLeft(l:b4, 24), MemvwrShiftLeft(l:b5, 16)), or(MemvwrShiftLeft(l:b6, 8), l:b7))
+    let s:dec_u64 = or(MemvwrShiftLeft(s:dec_u32, 32), l:lo)
+  endif
+  let s:dec_i64 = s:dec_u64
+  let s:dec_f64 = s:DecodeFloat64(s:dec_u64)
+  let s:ptr_str = printf("0x%016X", s:dec_u64)
 endfunction
 
 "------------------------------
-" Floating point numbers
+" Floating-point (IEEE 754)
 "
-function! s:InspectFloat32(idx, little_endian)
-  if a:idx + 4 > s:memvwr_blob_len | return -1 | endif
+function! s:DecodeFloat32(u32_val)
+  let l:result   = 0.0
 
-  let l:result  = 0
-  let l:u32_val = s:InspectUint32(a:idx, a:little_endian)
-
-  let l:sign     = and(0x80000000, l:u32_val)
-  let l:exponent = and(0x7F800000, l:u32_val)
-  let l:mantissa = and(0x7FFFFF, l:u32_val)
+  let l:sign     = and(0x80000000, a:u32_val)
+  let l:exponent = and(0x7F800000, a:u32_val)
+  let l:mantissa = and(0x7FFFFF, a:u32_val)
 
   let s:f32_sign     = (l:sign != 0) ? 1 : 0
   let s:f32_exponent = MemvwrShiftRight(l:exponent, 23)
@@ -1163,16 +1141,13 @@ function! s:InspectFloat32(idx, little_endian)
   return l:result
 endfunction
 
-function! s:InspectFloat64(idx, little_endian)
-  if a:idx + 8 > s:memvwr_blob_len | return -1 | endif
-
-  let l:result  = 0
-  let l:u64_val = s:InspectUint64(a:idx, a:little_endian)
+function! s:DecodeFloat64(u64_val)
+  let l:result = 0.0
 
   " NOTE: l:sign -> check for negative signed 64-bit Number type (assumed)
-  let l:sign     = (l:u64_val < 0) ? 1 : 0
-  let l:exponent = and(0x7FF0000000000000, l:u64_val)
-  let l:mantissa = and(0x0FFFFFFFFFFFFF, l:u64_val)
+  let l:sign     = (a:u64_val < 0) ? 1 : 0
+  let l:exponent = and(0x7FF0000000000000, a:u64_val)
+  let l:mantissa = and(0x0FFFFFFFFFFFFF, a:u64_val)
 
   let s:f64_sign     = l:sign
   let s:f64_exponent = MemvwrShiftRight(l:exponent, 52)
@@ -1275,6 +1250,17 @@ function! s:MemvwrStateStr()
          \ , printf("%-*s", 36, 's:memvwr_popup_inspector_name:')       . s:memvwr_popup_inspector_name
          \ , printf("%-*s", 36, 's:memvwr_popup_inspector_bufnr:')      . s:memvwr_popup_inspector_bufnr
          \ , printf("%-*s", 36, 's:memvwr_popup_inspector_winid:')      . s:memvwr_popup_inspector_winid
+         \ , printf("%-*s", 36, 's:dec_avail:')                         . s:dec_avail
+         \ , printf("%-*s", 36, 's:dec_u8:')                            . s:dec_u8
+         \ , printf("%-*s", 36, 's:dec_i8:')                            . s:dec_i8
+         \ , printf("%-*s", 36, 's:dec_u16:')                           . s:dec_u16
+         \ , printf("%-*s", 36, 's:dec_i16:')                           . s:dec_i16
+         \ , printf("%-*s", 36, 's:dec_u32:')                           . s:dec_u32
+         \ , printf("%-*s", 36, 's:dec_i32:')                           . s:dec_i32
+         \ , printf("%-*s", 36, 's:dec_u64:')                           . s:dec_u64
+         \ , printf("%-*s", 36, 's:dec_i64:')                           . s:dec_i64
+         \ , printf("%-*s", 36, 's:dec_f32:')                           . string(s:dec_f32)
+         \ , printf("%-*s", 36, 's:dec_f64:')                           . string(s:dec_f64)
          \ , printf("%-*s", 36, 's:f32_sign:')                          . s:f32_sign
          \ , printf("%-*s", 36, 's:f32_exponent:')                      . s:f32_exponent
          \ , printf("%-*s", 36, 's:f32_mantissa:')                      . s:f32_mantissa
@@ -1283,6 +1269,7 @@ function! s:MemvwrStateStr()
          \ , printf("%-*s", 36, 's:f64_exponent:')                      . s:f64_exponent
          \ , printf("%-*s", 36, 's:f64_mantissa:')                      . s:f64_mantissa
          \ , printf("%-*s", 36, 's:f64_type:')                          . s:f64_type
+         \ , printf("%-*s", 36, 's:ptr_str:')                           . s:ptr_str
          \ , printf("%-*s", 36, 's:memvwr_edited_byte_info:')           . string(s:memvwr_edited_byte_info)
          \ , printf("%-*s", 36, 's:memvwr_edited_byte_prev_val:')       . s:memvwr_edited_byte_prev_val
          \ , printf("%-*s", 36, 's:memvwr_edit_mode_info:')             . string(s:memvwr_edit_mode_info)
@@ -1346,7 +1333,7 @@ command! -nargs=* Mem call s:MemvwrOpen() | call s:Mem(<f-args>)
 let s:memvwr_test_blob = 0z00000000.80000000.3F800000.BF800000.7F800000.FF800000.7FC00000.00000001.40490FDB.00000000.00000000.80000000.00000000.3FF00000.00000000.BFF00000.00000000.7FF00000.00000000.FFF00000.00000000.7FF80000.00000000.400921FB.54442D18.40000000.00000000.0000007F.FFFFFFFF.FFFFFFFF
 let s:memvwr_test_blob_len = len(s:memvwr_test_blob)
 
-command!          MemvwrTest       call s:MemvwrOpen() | call MemvwrFromBlob(s:memvwr_test_blob, 0, 4, 'x', 3) | call s:MemvwrInfoWinOpen()
+command! MemvwrTest call s:MemvwrOpen() | call MemvwrFromBlob(s:memvwr_test_blob, 0, 4, 'x', 3) | call s:MemvwrInfoWinOpen()
 
 " Test blob (Big-Endian 32-bit float):
 " -----------------------------------------------------------------------
@@ -1532,6 +1519,8 @@ function! MemvwrFromBlob(blob, start_addr, bytes_per_row=16, fmt='x', addr_style
   let s:memvwr_fmt           = a:fmt
   let s:memvwr_addr_style    = a:addr_style
   let s:memvwr_edited_byte_info = []
+  let s:memvwr_cursor_is_valid  = 0
+  let s:memvwr_cursor_blob_idx  = -1
   let s:memvwr_last_valid_cursor_blob_idx = 0
 
   " Update timestamp, format and header strings, and the bytes and ASCII fields start column
@@ -1735,22 +1724,6 @@ function! MemvwrGetInfo(key='all')
       let l:result = s:memvwr_popup_inspector_bufnr
     elseif a:key == 'popup_inspector_winid'
       let l:result = s:memvwr_popup_inspector_winid
-    elseif a:key == 'f32_sign'
-      let l:result = s:f32_sign
-    elseif a:key == 'f32_exponent'
-      let l:result = s:f32_exponent
-    elseif a:key == 'f32_mantissa'
-      let l:result = s:f32_mantissa
-    elseif a:key == 'f32_type'
-      let l:result = s:f32_type
-    elseif a:key == 'f64_sign'
-      let l:result = s:f64_sign
-    elseif a:key == 'f64_exponent'
-      let l:result = s:f64_exponent
-    elseif a:key == 'f64_mantissa'
-      let l:result = s:f64_mantissa
-    elseif a:key == 'f64_type'
-      let l:result = s:f64_type
     elseif a:key == 'edited_byte_info'
       let l:result = s:memvwr_edited_byte_info
     elseif a:key == 'edited_byte_prev_val'
@@ -1802,14 +1775,6 @@ function! MemvwrGetInfo(key='all')
           \ , 'popup_inspector_name': s:memvwr_popup_inspector_name
           \ , 'popup_inspector_bufnr': s:memvwr_popup_inspector_bufnr
           \ , 'popup_inspector_winid': s:memvwr_popup_inspector_winid
-          \ , 'f32_sign': s:f32_sign
-          \ , 'f32_exponent': s:f32_exponent
-          \ , 'f32_mantissa': s:f32_mantissa
-          \ , 'f32_type': s:f32_type
-          \ , 'f64_sign': s:f64_sign
-          \ , 'f64_exponent': s:f64_exponent
-          \ , 'f64_mantissa': s:f64_mantissa
-          \ , 'f64_type': s:f64_type
           \ , 'edited_byte_info': s:memvwr_edited_byte_info
           \ , 'edited_byte_prev_val': s:memvwr_edited_byte_prev_val
           \ , 'edit_mode_info': s:memvwr_edit_mode_info
